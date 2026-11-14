@@ -1,8 +1,7 @@
 extern crate vlc;
 use crate::defs::{AudioBackendState, AudioRequest, AudioState, DBData, DBRequest, RepeatMode};
 use log::{debug, error};
-use rand::rngs::ThreadRng;
-use rand::Rng;
+use rand::random_range;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -208,7 +207,7 @@ pub fn create_player_instance(
         let mut current_location: String = "".to_string();
 
         let mut shuffle: bool = false;
-        let mut rng: ThreadRng = rand::rng();
+        //let mut rng: ThreadRng = rand::rng();
 
         let mut repeat: RepeatMode = RepeatMode::RepeatNone;
 
@@ -372,7 +371,7 @@ pub fn create_player_instance(
                             let mut shuffled_index: usize = 0;
 
                             if shuffle && repeat != RepeatMode::RepeatTrack {
-                                shuffled_index = rng.random_range(..queue.len());
+                                shuffled_index = random_range(..queue.len());
                             }
 
                             current_id = queue_ids.remove(shuffled_index);
@@ -686,7 +685,7 @@ pub fn create_player_instance(
                             let mut shuffled_index: usize = 0;
 
                             if shuffle && repeat != RepeatMode::RepeatTrack {
-                                shuffled_index = rng.random_range(..queue.len());
+                                shuffled_index = random_range(..queue.len());
                             }
 
                             current_id = queue_ids.remove(shuffled_index);
@@ -743,7 +742,7 @@ pub fn create_player_instance(
 
                         // TODO: correct? repeat track would not play from new tracks...
                         if shuffle && repeat != RepeatMode::RepeatTrack {
-                            shuffled_index = rng.random_range(..queue.len());
+                            shuffled_index = random_range(..queue.len());
                         }
 
                         current_id = queue_ids.remove(shuffled_index);
