@@ -24,11 +24,63 @@
   import Loading from "../Views/Loading.svelte";
   import { translations } from "../../localisation/localisation.svelte";
 
-  function positionClick(event: Event) {
-    if (event.target) {
-      let position = Number((event.target as HTMLInputElement).value);
-      invoke("audiorequest", { request: { Seek: position } });
+  let sliderValue = $state(0);
+  let dragging = $state(false);
+  let seekTarget: number | null = null;
+  let seekTimeout: number = 0;
+
+  $effect(() => {
+    if (dragging) return;
+    if (seekTarget !== null) {
+      seekTimeout -= 1;
+      if (audio_state.position !== seekTarget && seekTimeout > 0) return;
+      seekTarget = null;
     }
+    sliderValue = audio_state.position;
+  });
+
+  let hoverValue: number | null = $state(null);
+  let hoverLeft = $state(0);
+  let slider = $state<HTMLInputElement | null>(null);
+
+  function updateHover(clientX: number) {
+    if (!slider) return;
+    const rect = slider.getBoundingClientRect();
+    let thumbWidth = 0;
+    try {
+      thumbWidth = parseFloat(
+        getComputedStyle(slider, "::-webkit-slider-thumb").width,
+      );
+    } catch {
+      thumbWidth = 0;
+    }
+    if (!Number.isFinite(thumbWidth) || thumbWidth <= 0)
+      thumbWidth = rect.height;
+    const usable = Math.max(1, rect.width - thumbWidth);
+    const ratio = Math.min(
+      1,
+      Math.max(0, (clientX - rect.left - thumbWidth / 2) / usable),
+    );
+    hoverValue = Math.floor(ratio * total_time);
+    hoverLeft = Math.min(rect.width - 24, Math.max(24, clientX - rect.left));
+  }
+
+  function leaveSlider() {
+    // Keep tooltip until drag released.
+    if (dragging) return;
+    hoverValue = null;
+  }
+  // TODO: better integration with tauri events?
+  window.addEventListener("resize", leaveSlider);
+
+  function handleSeek() {
+    dragging = false;
+    // Fallback to sliderValue if hoverValue is null
+    seekTarget = hoverValue ?? sliderValue;
+    seekTimeout = 3;
+    // Drag released, hide tooltip if mouse is out
+    if (!slider?.matches(":hover")) hoverValue = null;
+    invoke("audiorequest", { request: { Seek: seekTarget } });
   }
 
   function toggleShuffle() {
@@ -81,7 +133,7 @@
   });
 
   const total_time: number = $derived(
-    currentTrack ? currentTrack.total_time : 1
+    currentTrack ? currentTrack.total_time : 1,
   );
 
   function handleContextMenu(event: MouseEvent) {
@@ -90,7 +142,6 @@
     }
   }
 
-  // TODO: deactivate value setting while user drags slider
   /*
       TODO: 
       display progress
@@ -233,9 +284,18 @@
           type="range"
           min="0"
           max={total_time}
-          value={audio_state.position}
-          onclick={positionClick}
+          bind:this={slider}
+          bind:value={sliderValue}
+          oninput={() => (dragging = true)}
+          onchange={handleSeek}
+          onmousemove={(e) => updateHover(e.clientX)}
+          onmouseleave={leaveSlider}
         />
+        {#if hoverValue !== null}
+          <div class="scrub-hover" style:left={`${hoverLeft}px`}>
+            {millisecondsToReadableString(hoverValue)}
+          </div>
+        {/if}
       </div>
     </div>
   {/if}
@@ -252,6 +312,7 @@
     grid-template-columns: var(--header-height) calc(
         100% - var(--header-height)
       );
+    gap: var(--header-gap);
   }
 
   .progress {
@@ -316,8 +377,25 @@
     text-overflow: ellipsis;
   }
 
+  .scrub {
+    position: relative;
+  }
+
   .scrub input {
     width: 100%;
+  }
+
+  .scrub .scrub-hover {
+    position: absolute;
+    bottom: calc(100%);
+    transform: translateX(-50%);
+    pointer-events: none;
+    white-space: nowrap;
+    padding: 0.2rem 0.5rem;
+    border-radius: var(--radius-small);
+    background: var(--background-hover);
+    color: var(--text);
+    font-size: 0.9rem;
   }
 
   .controls {
