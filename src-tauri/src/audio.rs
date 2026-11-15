@@ -748,6 +748,9 @@ pub fn create_player_instance(
                         current_id = queue_ids.remove(shuffled_index);
                         current_location = queue.remove(shuffled_index);
 
+                        // Workaround, play otherwise tries to use old_position
+                        old_position = 0;
+
                         mediaplayer.set_media(
                             &Media::new_path(&instance, current_location.clone()).unwrap(),
                         );
