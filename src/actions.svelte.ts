@@ -89,7 +89,7 @@ export function update_tracks(
   tracks: [Track],
   artistNames: [string],
   albumNames: [string],
-  genreNames: [string]
+  genreNames: [string],
 ) {
   invoke("dbrequest", {
     request: {
@@ -101,7 +101,7 @@ export function update_tracks(
 export function update_album(
   album: Album,
   artistName: string,
-  genreName: string
+  genreName: string,
 ) {
   invoke("dbrequest", {
     request: {
@@ -211,48 +211,55 @@ export function reset_custom_colors_dark() {
 }
 
 export function set_custom_colors() {
-  let styleSheet = document.styleSheets[0];
-  for (let i = 0; i < styleSheet.cssRules.length; i++) {
-    const ruleselector = styleSheet.cssRules[i] as CSSStyleRule;
-    if (ruleselector.selectorText === '[data-theme="custom"]') {
-      ruleselector.style.setProperty(
-        "--background",
-        config_state.custom_colors.background
-      );
-      ruleselector.style.setProperty(
-        "--background-active",
-        config_state.custom_colors.background_active
-      );
-      ruleselector.style.setProperty(
-        "--background-hover",
-        config_state.custom_colors.background_hover
-      );
-      ruleselector.style.setProperty(
-        "--background-button",
-        config_state.custom_colors.background_button
-      );
-      ruleselector.style.setProperty(
-        "--border-color",
-        config_state.custom_colors.border_color
-      );
-      ruleselector.style.setProperty(
-        "--accent-input",
-        config_state.custom_colors.accent_input
-      );
-      ruleselector.style.setProperty("--warn", config_state.custom_colors.warn);
-      ruleselector.style.setProperty("--text", config_state.custom_colors.text);
-      ruleselector.style.setProperty(
-        "--text-dim",
-        config_state.custom_colors.text_dim
-      );
-      ruleselector.style.setProperty(
-        "--text-highlight",
-        config_state.custom_colors.text_highlight
-      );
-      ruleselector.style.setProperty(
-        "--shadow",
-        config_state.custom_colors.shadow
-      );
+  for (const styleSheet of document.styleSheets) {
+    for (let i = 0; i < styleSheet.cssRules.length; i++) {
+      const ruleselector = styleSheet.cssRules[i] as CSSStyleRule;
+      if (ruleselector.selectorText === '[data-theme="custom"]') {
+        ruleselector.style.setProperty(
+          "--background",
+          config_state.custom_colors.background,
+        );
+        ruleselector.style.setProperty(
+          "--background-active",
+          config_state.custom_colors.background_active,
+        );
+        ruleselector.style.setProperty(
+          "--background-hover",
+          config_state.custom_colors.background_hover,
+        );
+        ruleselector.style.setProperty(
+          "--background-button",
+          config_state.custom_colors.background_button,
+        );
+        ruleselector.style.setProperty(
+          "--border-color",
+          config_state.custom_colors.border_color,
+        );
+        ruleselector.style.setProperty(
+          "--accent-input",
+          config_state.custom_colors.accent_input,
+        );
+        ruleselector.style.setProperty(
+          "--warn",
+          config_state.custom_colors.warn,
+        );
+        ruleselector.style.setProperty(
+          "--text",
+          config_state.custom_colors.text,
+        );
+        ruleselector.style.setProperty(
+          "--text-dim",
+          config_state.custom_colors.text_dim,
+        );
+        ruleselector.style.setProperty(
+          "--text-highlight",
+          config_state.custom_colors.text_highlight,
+        );
+        ruleselector.style.setProperty(
+          "--shadow",
+          config_state.custom_colors.shadow,
+        );
+      }
     }
   }
 }
@@ -286,7 +293,7 @@ export function buildContextMenu(
   event: MouseEvent,
   type: DataType,
   id: number,
-  view: ContextView
+  view: ContextView,
 ) {
   event.preventDefault();
 
@@ -404,7 +411,7 @@ export async function changeSystemTheme() {
   let theme = await getCurrentWindow().theme();
   document.documentElement.setAttribute(
     "data-theme",
-    theme != null ? theme : "dark"
+    theme != null ? theme : "dark",
   );
 }
 
