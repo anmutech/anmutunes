@@ -26,7 +26,11 @@
   let timeout: any;
 
   function prev() {
-    if (previous) {
+    if (
+      previous ||
+      audio_state.current_track == 0 ||
+      audio_state.position == 0
+    ) {
       clearTimeout(timeout);
       invoke("audiorequest", { request: "Prev" });
     } else {
