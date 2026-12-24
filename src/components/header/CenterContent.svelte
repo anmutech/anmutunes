@@ -46,20 +46,9 @@
   function updateHover(clientX: number) {
     if (!slider) return;
     const rect = slider.getBoundingClientRect();
-    let thumbWidth = 0;
-    try {
-      thumbWidth = parseFloat(
-        getComputedStyle(slider, "::-webkit-slider-thumb").width,
-      );
-    } catch {
-      thumbWidth = 0;
-    }
-    if (!Number.isFinite(thumbWidth) || thumbWidth <= 0)
-      thumbWidth = rect.height;
-    const usable = Math.max(1, rect.width - thumbWidth);
     const ratio = Math.min(
       1,
-      Math.max(0, (clientX - rect.left - thumbWidth / 2) / usable),
+      Math.max(0, (clientX - rect.left) / Math.max(1, rect.width)),
     );
     hoverValue = Math.floor(ratio * total_time);
     hoverLeft = Math.min(rect.width - 24, Math.max(24, clientX - rect.left));
