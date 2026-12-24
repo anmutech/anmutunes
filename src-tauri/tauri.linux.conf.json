@@ -5,10 +5,10 @@
         "bundleMediaFramework": false
       },
       "deb": {
-        "depends": ["libvlc-bin", "vlc-plugin-base"]
+        "depends": ["libmpv2"]
       },
       "rpm": {
-        "depends": ["vlc-libs", "vlc-plugins-base"]
+        "depends": ["mpv-libs"]
       }
     }
   }

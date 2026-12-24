@@ -5,8 +5,8 @@ use crate::{
     defs::{
         Album, Artist, ArtistAlbums, ArtistTracks, AudioTrack, BackendMessage, Composer,
         ComposerTracks, ConfigState, Cover, DBData, DBPlaylist, DBRequest, DBState, DBTrack, Data,
-        DataType, Genre, GenreTracks, Image, Notification, Order, Playlist, Progress, ProgressInfo,
-        Search, SpaceTime, Track,
+        DataType, Genre, GenreTracks, Image, MediaInterfaceMetadata, Notification, Order, Playlist,
+        Progress, ProgressInfo, Search, SpaceTime, Track,
     },
 };
 use base64::{engine::general_purpose, Engine as _};
@@ -3811,6 +3811,7 @@ pub fn create_sqlite_instance(
     app: AppHandle,
     db_receiver: Receiver<DBRequest>,
     data_sender: Sender<DBData>,
+    media_metadata_sender: Sender<MediaInterfaceMetadata>,
     mut config_state: ConfigState,
 ) {
     thread::spawn(move || {
@@ -4061,9 +4062,10 @@ pub fn create_sqlite_instance(
                                     _ => {}
                                 }
                             }
-                            DBRequest::AudioBackendRecover(history_ids, queue_ids) => {
+                            DBRequest::AudioBackendRecover(history_ids, current_id, queue_ids) => {
                                 let _ = data_sender.send(DBData::AudioBackendRecover(
                                     get_audiotracks_by_id(&conn, &history_ids),
+                                    get_audiotracks_by_id(&conn, &vec![current_id]),
                                     get_audiotracks_by_id(&conn, &queue_ids),
                                 ));
                             }
@@ -5416,6 +5418,36 @@ pub fn create_sqlite_instance(
                             }
                             DBRequest::ListenedToTrack(id) => {
                                 increment_plays_for_track(&conn, id);
+                            }
+                            DBRequest::MediaInterfaceMetadata(track_id) => {
+                                // Send metadata for the given track to the media interface.
+                                if let Some(track) = get_track_by_id(&conn, track_id) {
+                                    let artist =
+                                        get_artist_by_id(&conn, track.artist_id).map(|a| a.name);
+                                    let album = get_album_by_id(&conn, track.album_id);
+                                    let album_name = album.as_ref().map(|a| a.name.clone());
+                                    let cover = album.and_then(|a| {
+                                        if a.cover_id != 0 {
+                                            get_covers_by_id(&conn, &vec![a.cover_id])
+                                                .and_then(|mut covers| covers.pop())
+                                                .map(|c| c.data)
+                                        } else {
+                                            None
+                                        }
+                                    });
+
+                                    let media_metadata = MediaInterfaceMetadata {
+                                        id: track.id,
+                                        title: track.name,
+                                        artist: artist.unwrap_or_default(),
+                                        album: album_name.unwrap_or_default(),
+                                        position: 0,
+                                        length: track.total_time as i64,
+                                        cover,
+                                    };
+
+                                    let _ = media_metadata_sender.send(media_metadata);
+                                }
                             }
                         },
                         Err(error) => {

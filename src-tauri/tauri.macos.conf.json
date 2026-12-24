@@ -3,6 +3,6 @@
     "macOSPrivateApi": true
   },
   "bundle": {
-    "resources": ["./vlc/macos"]
+    "resources": ["./mpv/macos/lib"]
   }
 }

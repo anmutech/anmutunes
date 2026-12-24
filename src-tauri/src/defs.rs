@@ -224,23 +224,50 @@ pub enum DataType {
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
+pub enum MediaInterfaceRequest {
+    PlayPause,
+    Next,
+    Prev,
+    Seek(i64),         // absolute seek to position in ms
+    TrackChanged(i64), // request metadata for track id
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub enum MediaInterfaceChanges {
+    TrackChanged(i64),     // current track id, 0 if no track is playing
+    PlaybackChanged(bool), // true is playing, false is paused
+    PositionChanged(i64),  // current playback position in ms
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct MediaInterfaceMetadata {
+    pub id: i64,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub position: i64,         // current playback position in ms
+    pub length: i64,           // track length in ms, 0 if unknown
+    pub cover: Option<String>, // data URI of the album cover, if any
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
 pub enum AudioRequest {
     // Playback Events
     PlayPause(bool), // true is play, false is pause
     Next,
     Prev,
-    QueueJump(i64),
-    QueueMove(Vec<i64>),
-    QueueRemove(Vec<i64>),
+    QueueJump(i64), // jump to index in queue (0 is next track up to n-1, where n is the number of queued tracks)
+    QueueMove(Vec<i64>), // replace queue with this one
+    QueueRemove(Vec<i64>), // remove by index, start from the back
     HistoryJump(i64),
     HistoryRemove,
     Mute(bool), // true is mute, false is not
     Volume(i32),
-    Output(i32), // uses the output id
-    Seek(i64),
-    Shuffle(bool),
+    Output(i32),        // uses the output id
+    Seek(i64),          // seek in ms
+    Shuffle(bool),      // shuffle which track to play next from queue
     Repeat(RepeatMode), // no repeat, repeat one, repeat queue
-    Init,
+    Init,               // initialize audio backend
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -248,7 +275,7 @@ pub enum DBRequest {
     Play(DataType, Vec<i64>, Option<Vec<Order>>), // Play track(s),album(s),artist(s),composer(s),genre(s),playlist(s), by ID(s). composer and genre supports order.
     // Queue
     QueueInsert(DataType, Vec<i64>, Option<usize>, Option<Vec<Order>>), // insert track(s),album(s),artist(s),composer(s),genre(s),playlist(s), by ID(s). composer and genre supports order. defaults to append if no index is given
-    AudioBackendRecover(Vec<i64>, Vec<i64>),
+    AudioBackendRecover(Vec<i64>, i64, Vec<i64>),
     // Playlist
     NewPlaylist(Playlist), // Save current playlist with name and array of track IDs
     UpdatePlaylist(Playlist),
@@ -275,13 +302,18 @@ pub enum DBRequest {
     OpenContainingDir(DataType, i64),
     CopyNotCopied,
     ListenedToTrack(i64),
+    MediaInterfaceMetadata(i64), // send media metadata for the track with this id to the media interface
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub enum DBData {
     Play(Vec<AudioTrack>), // array of filepaths, overwrites current queue
     QueueInsert(Vec<AudioTrack>, Option<usize>), // insert filepaths. defaults to append if no index is given
-    AudioBackendRecover(Option<Vec<AudioTrack>>, Option<Vec<AudioTrack>>),
+    AudioBackendRecover(
+        Option<Vec<AudioTrack>>,
+        Option<Vec<AudioTrack>>,
+        Option<Vec<AudioTrack>>,
+    ),
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -319,10 +351,16 @@ pub struct AudioBackendState {
     pub position: i64,
     pub shuffle_mode: bool,
     pub repeat_mode: RepeatMode,
-    pub current_id: i64,
-    pub current_location: String,
+    pub current: i64,
     pub queue: Vec<i64>,
     pub history: Vec<i64>,
+}
+
+#[derive(Debug)]
+pub enum StateHint {
+    Prev,
+    Next,
+    None,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]

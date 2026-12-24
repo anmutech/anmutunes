@@ -2,12 +2,16 @@ mod audio;
 mod config;
 mod db;
 mod defs;
+mod media_control;
 
-extern crate vlc;
 use crate::audio::create_player_instance;
 use crate::config::{create_config, get_config, load_or_setup_config_path, set_config};
 use crate::db::create_sqlite_instance;
-use crate::defs::{AudioRequest, ConfigRequest, DBData, DBRequest};
+use crate::defs::{
+    AudioRequest, ConfigRequest, DBData, DBRequest, MediaInterfaceChanges, MediaInterfaceMetadata,
+    MediaInterfaceRequest,
+};
+use crate::media_control::create_media_control;
 use log::{debug, error};
 use std::sync::Mutex;
 use std::sync::{mpsc, mpsc::Sender};
@@ -142,17 +146,19 @@ pub fn run() {
     let (db_sender, db_receiver) = mpsc::channel::<DBRequest>();
     let (data_sender, data_receiver) = mpsc::channel::<DBData>();
     let db_sender_audio = db_sender.clone();
+    let (media_sender, media_receiver) = mpsc::channel::<MediaInterfaceRequest>();
+    let (media_metadata_sender, media_metadata_receiver) =
+        mpsc::channel::<MediaInterfaceMetadata>();
+    let (media_track_sender, media_track_receiver) = mpsc::channel::<MediaInterfaceChanges>();
 
     // Create builder and add logger
     let mut builder = tauri::Builder::default();
     builder = builder.plugin(tauri_logger);
 
-    #[cfg(not(target_os = "linux"))]
-    {
-        // This works great in dev, but fails in production on Gnome...
-        // Fractional scaling causes additional issue of window getting smaller on reopen
-        builder = builder.plugin(tauri_plugin_window_state::Builder::new().build());
-    }
+    // TODO:
+    // Earlier issue causing the window to change size on fractionally scaled GNOME seems gone.
+    // However, upon reopening the window does resume with default size on GNOME and KDE.
+    builder = builder.plugin(tauri_plugin_window_state::Builder::new().build());
 
     builder
         .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
@@ -160,7 +166,7 @@ pub fn run() {
         .plugin(tauri_plugin_os::init())
         .manage(Mutex::new(audio_sender.clone()))
         .manage(Mutex::new(db_sender))
-        .setup(|app| {
+        .setup(move |app| {
             match load_or_setup_config_path(app.handle().clone()) {
                 Ok(config_path) => {
                     match get_config(config_path.clone()) {
@@ -169,6 +175,7 @@ pub fn run() {
                                 app.handle().clone(),
                                 db_receiver,
                                 data_sender,
+                                media_metadata_sender.clone(),
                                 config_state,
                             );
                             create_player_instance(
@@ -176,6 +183,14 @@ pub fn run() {
                                 audio_receiver,
                                 data_receiver,
                                 db_sender_audio,
+                                media_receiver,
+                                media_track_sender.clone(),
+                            );
+                            create_media_control(
+                                app.handle().clone(),
+                                media_sender,
+                                media_metadata_receiver,
+                                media_track_receiver,
                             );
                         }
                         Err(error) => {
@@ -189,12 +204,21 @@ pub fn run() {
                                         audio_receiver,
                                         data_receiver,
                                         db_sender_audio,
+                                        media_receiver,
+                                        media_track_sender.clone(),
                                     );
                                     create_sqlite_instance(
                                         app.handle().clone(),
                                         db_receiver,
                                         data_sender,
+                                        media_metadata_sender.clone(),
                                         config_state,
+                                    );
+                                    create_media_control(
+                                        app.handle().clone(),
+                                        media_sender,
+                                        media_metadata_receiver,
+                                        media_track_receiver,
                                     );
                                 }
                                 Err(error) => {

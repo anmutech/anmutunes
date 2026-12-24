@@ -1,10 +1,13 @@
 {
   "bundle": {
-    "resources": { "vlc/windows/": "./" },
+    "resources": { "mpv/windows/lib": "./" },
     "windows": {
       "webviewInstallMode": {
         "silent": true,
         "type": "embedBootstrapper"
+      },
+      "nsis": {
+        "installMode": "perMachine"
       }
     }
   }

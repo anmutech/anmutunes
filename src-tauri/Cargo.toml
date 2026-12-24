@@ -1,6 +1,6 @@
 [package]
 name = "anmutunes"
-version = "1.0.0"
+version = "1.1.0"
 description = "A music player and organizer app"
 authors = ["Andreas (anmutech) Müller"]
 edition = "2021"
@@ -17,17 +17,11 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2.5.3", features = [] }
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-tauri = { version = "2.12.4", features = [] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-tauri = { version = "2.12.4", features = [] }
-
 [dependencies]
+tauri = { version = "2.12.4", features = [] }
 tauri-plugin-opener = "2.7.3"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
-vlc-rs = "0.3.0"
 sqlite = "0.37.0"
 symphonia = { version = "0.5.4", features = ["all", "opt-simd"] }
 image = "0.25.8"
@@ -40,6 +34,12 @@ log = "0.4.28"
 tauri-plugin-log = "2.10.2"
 directories = "6.0.0"
 tauri-plugin-os = "2.4.0"
+libmpv2 = "7.0.1"
+libc = "0.2.191"
+souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+raw-window-handle = "0.6"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-single-instance = "2.3.6"

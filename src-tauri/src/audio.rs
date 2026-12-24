@@ -1,14 +1,18 @@
-extern crate vlc;
-use crate::defs::{AudioBackendState, AudioRequest, AudioState, DBData, DBRequest, RepeatMode};
+use crate::defs::{
+    AudioBackendState, AudioRequest, AudioState, AudioTrack, DBData, DBRequest,
+    MediaInterfaceChanges, MediaInterfaceRequest, RepeatMode, StateHint,
+};
 use log::{debug, error};
-use rand::random_range;
+use rand::seq::SliceRandom;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use tauri::{AppHandle, Emitter, Manager};
-use vlc::{Event, EventType, Instance, Media, MediaPlayer, MediaPlayerAudioEx, Meta};
+
+use libmpv2::events::Event;
+use libmpv2::Mpv;
 
 fn format_time(milis: i64) -> String {
     let secs = milis / 1000; // convert miliseconds to seconds
@@ -16,46 +20,6 @@ fn format_time(milis: i64) -> String {
     let sec = secs % 60; // get the remaining seconds
 
     return format!("{}:{:02}", min, sec);
-}
-
-fn get_metadata(media: Media) -> String {
-    let metadata = format!(
-        "Artist: {}\nTitle: {}\nAlbum: {}\nGenre: {}\nTrackNumber: {}\nTrackTotal: {}\nTrackID: {}\nArtworkURL: {}\nURL: {}\nDescription: {}\nPublisher: {}\nDate: {}",
-        media
-            .get_meta(Meta::Artist)
-            .unwrap_or_else(|| "".to_string()),
-        media
-            .get_meta(Meta::Title)
-            .unwrap_or_else(|| "".to_string()),
-        media
-            .get_meta(Meta::Album)
-            .unwrap_or_else(|| "".to_string()),
-        media
-            .get_meta(Meta::Genre)
-            .unwrap_or_else(|| "".to_string()),
-        media
-            .get_meta(Meta::TrackNumber)
-            .unwrap_or_else(|| "".to_string()),
-        media
-            .get_meta(Meta::TrackTotal)
-            .unwrap_or_else(|| "".to_string()),
-        media
-            .get_meta(Meta::TrackID)
-            .unwrap_or_else(|| "".to_string()),
-        media
-            .get_meta(Meta::ArtworkURL)
-            .unwrap_or_else(|| "".to_string()),
-        media.get_meta(Meta::URL).unwrap_or_else(|| "".to_string()),
-        media
-            .get_meta(Meta::Description)
-            .unwrap_or_else(|| "".to_string()),
-        media
-            .get_meta(Meta::Publisher)
-            .unwrap_or_else(|| "".to_string()),
-        media.get_meta(Meta::Date).unwrap_or_else(|| "".to_string())
-    );
-
-    return metadata;
 }
 
 pub fn get_audio_backend_state(
@@ -144,707 +108,985 @@ pub fn set_audio_backend_state(
     }
 }
 
+fn mpv_get_playlist_pos(mpv: &Mpv) -> Option<i64> {
+    // pos = -1 if no current position (aka idle)
+    match mpv.get_property::<i64>("playlist-current-pos") {
+        Ok(pos) => Some(pos),
+        _ => None,
+    }
+}
+
+fn mpv_set_playlist_pos(mpv: &Mpv, pos: i64) -> Result<(), ()> {
+    match mpv.set_property("playlist-current-pos", pos) {
+        Ok(()) => return Ok(()),
+        Err(e) => {
+            error!("mpv: set playlist-current-pos failed: {e}");
+            return Err(());
+        }
+    }
+}
+
+fn mpv_playlist_count(mpv: &Mpv) -> Option<i64> {
+    match mpv.get_property::<i64>("playlist-count") {
+        Ok(count) => Some(count),
+        _ => None,
+    }
+}
+
+fn mpv_playback_time(mpv: &Mpv) -> Option<i64> {
+    match mpv.get_property::<f64>("playback-time/full") {
+        Ok(p) => Some((p * 1000.0) as i64),
+        _ => None,
+    }
+}
+
+fn mpv_remove_playlist_section(mpv: &Mpv, start: usize, end: usize) {
+    if start <= end {
+        for pos in (start..end).rev() {
+            if let Err(e) = mpv.command("playlist-remove", &[&pos.to_string()]) {
+                error!("mpv: remove queue position {pos} failed: {e}");
+            }
+        }
+    }
+}
+
+fn mpv_empty_queue(mpv: &Mpv, queue_len: usize) {
+    if let Some(count) = mpv_playlist_count(mpv) {
+        if queue_len <= count as usize {
+            mpv_remove_playlist_section(mpv, count as usize - queue_len, count as usize);
+        }
+    }
+}
+
+fn mpv_empty_history(mpv: &Mpv, history_len: usize) {
+    if let Some(count) = mpv_playlist_count(mpv) {
+        if history_len <= count as usize {
+            mpv_remove_playlist_section(mpv, 0, history_len);
+        }
+    }
+}
+
+fn mpv_set_index(mpv: &Mpv, index: i64) -> Result<(), ()> {
+    if let Err(e) = mpv.command("playlist-play-index", &[&index.to_string()]) {
+        error!("mpv: start at position failed: {e}");
+        return Err(());
+    }
+    Ok(())
+}
+
+fn mpv_recover_oldposition(mpv: &Mpv, position: f64) {
+    let seek_deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    loop {
+        match mpv.set_property("time-pos", position / 1000.0) {
+            Ok(()) => break,
+            Err(_) if std::time::Instant::now() < seek_deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => {
+                error!("mpv: seek to position failed: {e}");
+                break;
+            }
+        }
+    }
+}
+
+fn mpv_seek_position(mpv: &Mpv, position: f64) -> Result<(), ()> {
+    if let Err(e) = mpv.set_property("playback-time", position / 1000.0) {
+        error!("mpv: seek to {position}ms failed: {e}");
+        return Err(());
+    }
+    Ok(())
+}
+
+fn mpv_should_play(mpv: &Mpv, should_play: bool) -> bool {
+    if let Err(e) = mpv.set_property("pause", !should_play) {
+        error!("mpv: play failed: {e}");
+        !should_play
+    } else {
+        should_play
+    }
+}
+
+fn mpv_is_playing(mpv: &Mpv) -> bool {
+    if let Some(pos) = mpv_get_playlist_pos(mpv) {
+        if pos != -1 {
+            return match mpv.get_property::<bool>("pause") {
+                Ok(is_paused) => !is_paused,
+                Err(e) => {
+                    error!("mpv: get pause failed: {e}");
+                    false
+                }
+            };
+        }
+    }
+
+    false
+}
+
+fn mpv_is_muted(mpv: &Mpv) -> bool {
+    return match mpv.get_property::<bool>("mute") {
+        Ok(is_paused) => !is_paused,
+        Err(e) => {
+            error!("mpv: get mute failed: {e}");
+            false
+        }
+    };
+}
+
+fn mpv_should_mute(mpv: &Mpv, should_mute: bool) -> bool {
+    if let Err(e) = mpv.set_property("mute", should_mute) {
+        error!("mpv: should_mute ({should_mute}) failed: {e}");
+        !should_mute
+    } else {
+        should_mute
+    }
+}
+
+fn mpv_stop(mpv: &Mpv) {
+    if let Err(e) = mpv.command("stop", &["keep-playlist"]) {
+        error!("mpv: stop failed: {e}");
+    }
+    mpv_should_play(mpv, false);
+}
+
+// TODO: return Ok/Err
+fn mpv_append_file(mpv: &Mpv, track: &AudioTrack) {
+    if let Err(e) = mpv.command("loadfile", &[&track.location, "append"]) {
+        error!("mpv: add {} failed: {e}", track.location);
+    }
+}
+
+// TODO: return Vec<Result> to allow parsing which were appended successfully
+fn mpv_append_files(mpv: &Mpv, audiotracks: &Vec<AudioTrack>) {
+    for track in audiotracks {
+        mpv_append_file(mpv, &track);
+    }
+}
+
+fn _mpv_print_playlist(mpv: &Mpv) {
+    match mpv_playlist_count(mpv) {
+        Some(count) => {
+            debug!("Count: {count}");
+            if count > 0 {
+                for i in 0..count {
+                    if let Ok(filename) =
+                        mpv.get_property::<String>(&format!("playlist/{i}/filename"))
+                    {
+                        debug!("Entry ({i}): {filename}")
+                    }
+                }
+            }
+        }
+        _ => {
+            debug!("No playlist-count...")
+        }
+    }
+}
+
+fn _mpv_idle_now(mpv: &Mpv) -> bool {
+    matches!(mpv.get_property::<bool>("idle-active"), Ok(true))
+}
+
+fn mpv_set_repeat_mode(mpv: &Mpv, repeat: &RepeatMode) {
+    match repeat {
+        RepeatMode::RepeatTrack => {
+            let _ = mpv.set_property("loop-file", "inf");
+        }
+        _ => {
+            let _ = mpv.set_property("loop-file", 0);
+        }
+    }
+}
+
+fn ids_from_audiotracks(audiotracks: &Vec<AudioTrack>) -> Vec<i64> {
+    audiotracks.iter().map(|track| track.id).collect()
+}
+
+fn create_shuffled_queue(
+    shuffled_queue: &mut Vec<AudioTrack>,
+    queue: &Vec<AudioTrack>,
+    shuffle: bool,
+) {
+    shuffled_queue.clear();
+    shuffled_queue.extend_from_slice(queue);
+
+    if shuffle {
+        shuffled_queue.shuffle(&mut rand::rng());
+    }
+}
+
+fn remove_track_by_id(audiotracks: &mut Vec<AudioTrack>, id: i64) {
+    if let Some(index) = audiotracks.iter().position(|track| track.id == id) {
+        audiotracks.remove(index);
+    }
+}
+
+fn empty_track() -> AudioTrack {
+    AudioTrack {
+        id: 0,
+        location: "".to_string(),
+    }
+}
+
+fn mpv_set_index_or(mpv: &Mpv, index: usize, next: bool) -> StateHint {
+    // resume at current when mpv is idle, else play next
+    match mpv_get_playlist_pos(mpv) {
+        Some(pos) if pos == -1 => {
+            let _ = mpv_set_index(mpv, index as i64);
+            if next {
+                StateHint::Next
+            } else {
+                StateHint::Prev
+            }
+        }
+        Some(_) => {
+            if next {
+                // https://mpv.io/manual/master/#playlist-manipulation
+                // /force to terminate playback if there are no more files on the playlist.
+                if let Err(e) = mpv.command("playlist-next", &["force"]) {
+                    error!("mpv: next failed: {e}");
+                    return StateHint::None;
+                }
+
+                StateHint::Next
+            } else {
+                // https://mpv.io/manual/master/#playlist-manipulation
+                // /force to terminate playback if there are no more files on the playlist.
+                if let Err(e) = mpv.command("playlist-prev", &["force"]) {
+                    error!("mpv: prev failed: {e}");
+                    return StateHint::None;
+                }
+
+                StateHint::Prev
+            }
+        }
+        None => {
+            debug!("mpv_set_index_or: mpv_get_playlist_pos returned None.");
+            StateHint::None
+        }
+    }
+}
+
+fn mpv_repeat_queue_fix(
+    mpv: &Mpv,
+    repeat: &RepeatMode,
+    queue: &Vec<AudioTrack>,
+    current: &AudioTrack,
+) {
+    if *repeat == RepeatMode::RepeatQueue && current.id != 0 {
+        if queue.is_empty() {
+            mpv_set_repeat_mode(mpv, &RepeatMode::RepeatTrack);
+        } else {
+            mpv_set_repeat_mode(mpv, &RepeatMode::RepeatQueue);
+        }
+    }
+}
+
 pub fn create_player_instance(
     app: AppHandle,
     audio_receiver: Receiver<AudioRequest>,
     db_data_receiver: Receiver<DBData>,
     db_sender_audio: Sender<DBRequest>,
+    media_receiver: Receiver<MediaInterfaceRequest>,
+    media_track_sender: Sender<MediaInterfaceChanges>,
 ) {
     /*
     TODO:
     Detect when anmutunes gets terminated.
     In a graceful shutdown, store play position of track.
      */
-    thread::spawn(move || loop {
-        // VLC thread
-        /*
-         * Init vlc and loop to receive input and event
-         */
+    thread::spawn(move || {
+        loop {
+            // MPV thread
 
-        #[cfg(target_os = "macos")]
-        {
-            match std::env::current_exe() {
-                Ok(mut dir) => {
-                    // Remove executable and MacOS dir
-                    dir.pop();
-                    dir.pop();
-
-                    // On macOS set_var seems to be unsafe
-                    unsafe {
-                        std::env::set_var(
-                            "VLC_PLUGIN_PATH",
-                            dir.join("Resources")
-                                .join("vlc")
-                                .join("macos")
-                                .join("plugins")
-                                .display()
-                                .to_string(),
-                        )
-                    };
-                    /*set_var(
-                        "VLC_PLUGIN_PATH",
-                        "/Applications/anmutunes.app/Contents/Resources/vlc/plugins",
-                    );*/
-                }
-                Err(_error) => {
-                    // TODO: send to frontend
+            #[cfg(target_os = "linux")]
+            {
+                // otherwise mpv fails to init
+                // TODO: test if LC_NUMERIC is set to C?
+                unsafe {
+                    libc::setlocale(libc::LC_NUMERIC, &("C".as_bytes()[0] as i8));
                 }
             }
-        }
 
-        // Create an instance of VLC
-        let instance = Instance::new().unwrap();
+            // Vector of AudioTracks (ids and paths/URLs to your media files)
+            let mut queue: Vec<AudioTrack> = vec![];
+            let mut shuffled_queue: Vec<AudioTrack> = vec![];
+            let mut history: Vec<AudioTrack> = vec![];
+            let mut current: AudioTrack = empty_track();
 
-        // Vector of track IDs
-        let mut queue_ids: Vec<i64> = vec![];
-        let mut history_ids: Vec<i64> = vec![];
+            let mut shuffle: bool = false;
+            let mut repeat: RepeatMode = RepeatMode::RepeatNone;
 
-        // Vector containing the paths or URLs to your media files
-        let mut queue: Vec<String> = vec![];
-        let mut history: Vec<String> = vec![];
+            let mut volume: i32 = 100;
 
-        let mut current_id: i64 = 0;
-        let mut current_location: String = "".to_string();
+            let mut state_hint: StateHint = StateHint::None;
 
-        let mut shuffle: bool = false;
-        //let mut rng: ThreadRng = rand::rng();
+            let audio_backend_state_name = if tauri::is_dev() {
+                "debug.audio_backend_state.json"
+            } else {
+                "audio_backend_state.json"
+            };
 
-        let mut repeat: RepeatMode = RepeatMode::RepeatNone;
-
-        let mut volume: i32 = 100;
-
-        // Create a media player
-        let mediaplayer = MediaPlayer::new(&instance).unwrap();
-
-        let _ = mediaplayer.set_volume(volume);
-
-        // Set up event listener for end of media
-        let events = mediaplayer.event_manager();
-
-        let (event_sender, event_receiver) = mpsc::channel::<Event>();
-        let sender_copy = event_sender.clone();
-        let _ = events.attach(EventType::MediaPlayerEndReached, move |e, _| {
-            let _ = sender_copy.send(e);
-        });
-
-        let sender_copy2 = event_sender.clone();
-        let _ = events.attach(EventType::MediaPlayerMediaChanged, move |e, _| {
-            let _ = sender_copy2.send(e);
-        });
-
-        let audio_backend_state_name = if tauri::is_dev() {
-            "debug.audio_backend_state.json"
-        } else {
-            "audio_backend_state.json"
-        };
-
-        let audio_backend_state_path = match app.path().app_local_data_dir() {
-            Ok(mut data_path) => {
-                data_path.push(audio_backend_state_name);
-                data_path
-            }
-            Err(error) => {
-                error!("{}", error);
-                PathBuf::new()
-            }
-        };
-
-        let mut old_position = 0;
-
-        if audio_backend_state_path.ends_with(audio_backend_state_name) {
-            match get_audio_backend_state(&audio_backend_state_path) {
-                Ok(audio_backend_state) => {
-                    shuffle = audio_backend_state.shuffle_mode;
-                    repeat = audio_backend_state.repeat_mode;
-                    current_id = audio_backend_state.current_id;
-                    // TODO: this data is not trustworthy and should not be used. Instead get location from index.
-                    current_location = audio_backend_state.current_location;
-                    if current_location != "" {
-                        mediaplayer.set_media(
-                            &Media::new_path(&instance, current_location.clone()).unwrap(),
-                        );
-                    }
-                    volume = audio_backend_state.volume;
-                    let _ = mediaplayer.set_volume(volume);
-                    old_position = audio_backend_state.position;
-                    let _ = db_sender_audio
-                        .send(DBRequest::AudioBackendRecover(
-                            audio_backend_state.history,
-                            audio_backend_state.queue,
-                        ))
-                        .unwrap();
+            let audio_backend_state_path = match app.path().app_local_data_dir() {
+                Ok(mut data_path) => {
+                    data_path.push(audio_backend_state_name);
+                    data_path
                 }
                 Err(error) => {
                     error!("{}", error);
+                    PathBuf::new()
                 }
-            }
-        }
-
-        // Event and input handling loop
-        loop {
-            // TODO: package all requests into single receiver to get rid of delays?
-            // Wait for mediaplayer event or user input
-            let audio_request = audio_receiver.recv_timeout(std::time::Duration::from_millis(100));
-            let vlc_event = event_receiver.recv_timeout(std::time::Duration::from_millis(100));
-            let db_data = db_data_receiver.recv_timeout(std::time::Duration::from_millis(100));
-
-            let mut audio_state = AudioState {
-                is_playing: None,
-                is_muted: None,
-                volume: None,
-                output: None,
-                position: None,
-                shuffle_mode: None,
-                repeat_mode: None,
-                current_track: None,
-                queue: None,
-                history: None,
             };
 
-            let mut write_audio_backend_state = false;
+            let mut old_position = None;
 
-            /*
-            TODO: create function for Play and Next that covers all playback options, including shuffle.
-             */
+            if audio_backend_state_path.ends_with(audio_backend_state_name) {
+                match get_audio_backend_state(&audio_backend_state_path) {
+                    Ok(audio_backend_state) => {
+                        shuffle = audio_backend_state.shuffle_mode;
+                        repeat = audio_backend_state.repeat_mode;
+                        volume = audio_backend_state.volume;
+                        old_position = match audio_backend_state.current {
+                            0 => None,
+                            _ => Some(audio_backend_state.position),
+                        };
+                        // How fast is recovery? Can it interfere at startup?
+                        if let Err(error) = db_sender_audio.send(DBRequest::AudioBackendRecover(
+                            audio_backend_state.history,
+                            audio_backend_state.current,
+                            audio_backend_state.queue,
+                        )) {
+                            error!("mpv: failed to send AudioBackendRecover: {error}");
+                        }
+                    }
+                    Err(error) => {
+                        error!("{}", error);
+                    }
+                }
+            }
 
-            match audio_request {
-                Ok(result) => match result {
-                    AudioRequest::PlayPause(is_playing) => {
-                        if current_id != 0 {
-                            println!("Playing: {}", current_id);
-                            if is_playing {
-                                println!("start playing");
-                                match mediaplayer.play() {
-                                    Ok(()) => {
-                                        // Workaround to recover old playback position
-                                        if old_position != 0 {
-                                            mediaplayer.set_time(old_position);
-                                            old_position = 0;
-                                        }
+            // Create an instance of mpv
+            let mpv = Mpv::with_initializer(|init| {
+                init.set_option("idle", true)?;
+                init.set_option("really-quiet", true)?;
+                // When a track has embedded cover art, mpv shows it in a floating window.
+                // `audio-display` set to `no` disables this in mpv >= 0.40.
+                // `cover-art-auto` set to `no` disables this inlegacy mpv.
+                // Each is ignored on the other side's mpv version.
+                // TODO: is there any situation where mpv < 0.40 is targeted?
+                let _ = init.set_option("audio-display", "no");
+                let _ = init.set_option("cover-art-auto", "no");
+                let _ = init.set_option("volume", volume as i64);
+                // Audio Output driver selection
+                /*if let Some(a) = &ao {
+                    init.set_option("ao", a.as_str())?;
+                }
+                // Set a socket for ipc communication
+                if let Some(p) = &ipc {
+                    init.set_option("input-ipc-server", p.as_str())?;
+                }*/
+                Ok(())
+            })
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+            .unwrap();
 
-                                        audio_state.is_playing = Some(true);
-                                        audio_state.current_track = Some(current_id);
-                                    }
-                                    Err(_error) => {}
-                                }
+            // Track the last state notified to the media metadata interface to avoid duplicate signals.
+            let mut last_notified_track: i64 = -1;
+            let mut last_notified_playing: Option<bool> = None;
+            let mut last_notified_position: i64 = -1;
+
+            loop {
+                // Wait for mediaplayer event or user input
+                let mpv_event = mpv.wait_event(0.05);
+                let audio_request = audio_receiver.try_recv();
+                let db_data = db_data_receiver.try_recv();
+                let media_request = media_receiver.try_recv();
+
+                let mut audio_state = AudioState {
+                    is_playing: None,
+                    is_muted: None,
+                    volume: None,
+                    output: None,
+                    position: None,
+                    shuffle_mode: None,
+                    repeat_mode: None,
+                    current_track: None,
+                    queue: None,
+                    history: None,
+                };
+
+                let mut write_audio_backend_state = false;
+
+                match audio_request {
+                    Ok(result) => match result {
+                        AudioRequest::PlayPause(should_play) => {
+                            if current.id != 0 {
+                                let _ = mpv_should_play(&mpv, should_play);
+                                write_audio_backend_state = true;
                             } else {
-                                println!("stop playing");
-                                mediaplayer.pause();
-                                audio_state.is_playing = Some(false);
+                                debug!("Nothing to play/pause");
+                            }
+                        }
+                        AudioRequest::Next => {
+                            if !queue.is_empty() {
+                                state_hint = mpv_set_index_or(&mpv, history.len(), true);
+                            } else {
+                                mpv_stop(&mpv);
+                                state_hint = StateHint::Next;
+                                audio_state.current_track = Some(0);
+                                write_audio_backend_state = true;
+                            }
+                        }
+                        AudioRequest::Prev => {
+                            if !history.is_empty() {
+                                state_hint = mpv_set_index_or(&mpv, history.len() - 1, false);
+                            } else {
+                                mpv_stop(&mpv);
+                                state_hint = StateHint::Prev;
+                                audio_state.current_track = Some(0);
+                                write_audio_backend_state = true;
+                            }
+                        }
+                        AudioRequest::QueueJump(index) => {
+                            // Move current into history, discard all others before selected queue index
+                            // Move selected queue index into current.
+                            match usize::try_from(index) {
+                                Ok(index) => {
+                                    if queue.len() > index {
+                                        mpv_empty_queue(&mpv, queue.len());
+
+                                        // remove entries from queue up to index
+                                        queue.drain(0..index);
+                                        create_shuffled_queue(&mut shuffled_queue, &queue, shuffle);
+                                        // pin the jump target to the front so it is the track mpv plays next
+                                        if let Some(front) = queue.first() {
+                                            if let Some(target) = shuffled_queue
+                                                .iter()
+                                                .position(|track| track.id == front.id)
+                                            {
+                                                shuffled_queue.swap(0, target);
+                                            }
+                                        }
+                                        mpv_append_files(&mpv, &shuffled_queue);
+
+                                        state_hint = mpv_set_index_or(&mpv, history.len(), true);
+                                        mpv_should_play(&mpv, true);
+                                        // TODO: always update current_track in StartFile/EndFile event?
+                                        audio_state.queue = Some(ids_from_audiotracks(&queue));
+                                    } else {
+                                        mpv_stop(&mpv);
+                                    }
+                                }
+                                Err(e) => {
+                                    error!("mpv: QueueJump got invalid index {index}: {e}");
+                                }
                             }
 
                             write_audio_backend_state = true;
-                        } else {
-                            println!("Nothing to play/pause");
-                            audio_state.is_playing = Some(false);
                         }
-                    }
-                    AudioRequest::Next => {
-                        let is_playing = mediaplayer.is_playing();
-                        if queue.len() > 0 || repeat != RepeatMode::RepeatNone {
-                            /*
-                            TODO:
-                            unload prev_media
-                            move current_media into prev_media
-                            move next_media into current_media
-                            load new next_media
-                             */
+                        AudioRequest::QueueMove(vec_ids) => {
+                            // vec_ids contains the track_ids in the new order
+                            let mut new_queue = vec![];
 
-                            // TODO: needs proper testing, this has code smell...
-                            if current_id != 0 {
-                                history_ids.push(current_id);
-                                history.push(current_location.clone());
-                            }
-
-                            match repeat {
-                                RepeatMode::RepeatNone => {}
-                                RepeatMode::RepeatQueue => {
-                                    queue_ids.push(current_id);
-                                    queue.push(current_location);
-                                }
-                                RepeatMode::RepeatTrack => {
-                                    queue_ids.insert(0, current_id);
-                                    queue.insert(0, current_location);
+                            for id in vec_ids {
+                                match queue.iter().position(|i| i.id == id) {
+                                    Some(index) => new_queue.push(queue[index].clone()),
+                                    None => {
+                                        error!("mpv: QueueMove got unknown track id {id}");
+                                    }
                                 }
                             }
 
-                            let mut shuffled_index: usize = 0;
+                            mpv_empty_queue(&mpv, queue.len());
+                            queue = new_queue;
+                            create_shuffled_queue(&mut shuffled_queue, &queue, shuffle);
 
-                            if shuffle && repeat != RepeatMode::RepeatTrack {
-                                shuffled_index = random_range(..queue.len());
-                            }
+                            mpv_append_files(&mpv, &shuffled_queue);
 
-                            current_id = queue_ids.remove(shuffled_index);
-                            current_location = queue.remove(shuffled_index);
-
-                            mediaplayer.set_media(
-                                &Media::new_path(&instance, current_location.clone()).unwrap(),
-                            );
-
-                            if is_playing {
-                                mediaplayer.play().unwrap();
-                            }
-
-                            audio_state.queue = Some(queue_ids.clone());
-                        } else {
-                            if current_id != 0 {
-                                history_ids.push(current_id);
-                                history.push(current_location);
-                            }
-
-                            current_id = 0;
-                            current_location = "".to_string();
-
-                            mediaplayer.stop();
+                            write_audio_backend_state = true;
+                            audio_state.queue = Some(ids_from_audiotracks(&queue));
                         }
+                        AudioRequest::QueueRemove(mut indices) => {
+                            // easier than using mpv command "playlist-remove" with index
+                            mpv_empty_queue(&mpv, queue.len());
 
-                        write_audio_backend_state = true;
-                        audio_state.current_track = Some(current_id);
-                        audio_state.history = Some(history_ids.clone());
-                    }
-                    AudioRequest::Prev => {
-                        if history.len() > 0 {
-                            /*
-                            TODO:
-                            unload next_media
-                            move current_media into next_media
-                            move prev_media into current_media
-                            load new prev_media
-                             */
-                            let is_playing = mediaplayer.is_playing();
-
-                            // TODO: needs proper testing, this has code smell...
-                            queue_ids.insert(0, current_id);
-                            queue.insert(0, current_location);
-
-                            current_id = history_ids.pop().unwrap();
-                            current_location = history.pop().unwrap();
-
-                            mediaplayer.set_media(
-                                &Media::new_path(&instance, current_location.clone()).unwrap(),
-                            );
-
-                            audio_state.current_track = Some(current_id);
-                            audio_state.queue = Some(queue_ids.clone());
-                            audio_state.history = Some(history_ids.clone());
-
-                            if is_playing {
-                                mediaplayer.play().unwrap();
-                            }
-                        } else {
-                            mediaplayer.stop();
-                        }
-
-                        write_audio_backend_state = true;
-                        // TODO: emit state for new active track? Requires ID
-                        //app.emit("audio_state", AudioState current track and maybe position(aka time?)).unwrap();
-                    }
-                    AudioRequest::QueueJump(index) => {
-                        // TODO: What is proper behaviour? move all previous tracks into history?
-                        // Move current into history, discard all others before selected queue_id
-                        // Move selected queue_id into current.
-                        let id: usize = index.try_into().unwrap();
-                        if queue.len() > id {
-                            // TODO: needs proper testing, this has code smell...
-                            if current_id != 0 {
-                                history_ids.push(current_id);
-                                history.push(current_location);
+                            // sort indices then remove in descending order
+                            indices.sort();
+                            for index in indices.iter().rev() {
+                                match usize::try_from(*index) {
+                                    Ok(index) if index < queue.len() => {
+                                        queue.remove(index);
+                                    }
+                                    Ok(_) => {} // out of range: nothing to remove
+                                    Err(e) => {
+                                        error!("mpv: QueueRemove got invalid index {index}: {e}");
+                                    }
+                                }
                             }
 
-                            current_id = queue_ids[id];
-                            current_location = queue[id].clone();
+                            create_shuffled_queue(&mut shuffled_queue, &queue, shuffle);
+                            mpv_append_files(&mpv, &shuffled_queue);
+                            mpv_repeat_queue_fix(&mpv, &repeat, &queue, &current);
 
-                            //  remove entries from queue up to and including id
-                            queue_ids.drain(0..=id);
-                            queue.drain(0..=id);
-
-                            mediaplayer.set_media(
-                                &Media::new_path(&instance, current_location.clone()).unwrap(),
-                            );
-                            mediaplayer.play().unwrap();
-
-                            audio_state.current_track = Some(current_id);
-                            audio_state.queue = Some(queue_ids.clone());
-                            audio_state.history = Some(history_ids.clone());
-                            audio_state.position = Some(mediaplayer.get_time().unwrap_or_default());
-                        } else {
-                            mediaplayer.stop();
+                            audio_state.queue = Some(ids_from_audiotracks(&queue));
+                            write_audio_backend_state = true;
                         }
+                        AudioRequest::HistoryJump(index) => {
+                            // Move current into history.
+                            // Move selected history_id into current.
+                            match usize::try_from(index) {
+                                Ok(index) => {
+                                    if history.len() > index {
+                                        mpv_empty_queue(&mpv, queue.len());
 
-                        write_audio_backend_state = true;
-                        audio_state.is_playing = Some(mediaplayer.is_playing());
-                    }
-                    AudioRequest::QueueMove(vec_ids) => {
-                        // vec_ids contains the track_ids in the new order
-                        let mut new_queue = vec![];
-                        let mut new_queue_ids = vec![];
-                        for id in vec_ids {
-                            let index = queue_ids.iter().position(|&i| i == id).unwrap();
-                            new_queue.push(queue[index].clone());
-                            new_queue_ids.push(queue_ids[index]);
-                        }
+                                        queue.insert(0, history[index].clone());
+                                        // ensure jump target is played next
+                                        shuffled_queue.insert(0, history[index].clone());
 
-                        queue = new_queue;
-                        queue_ids = new_queue_ids;
+                                        mpv_append_files(&mpv, &shuffled_queue);
+                                        mpv_repeat_queue_fix(&mpv, &repeat, &queue, &current);
 
-                        write_audio_backend_state = true;
-                        audio_state.queue = Some(queue_ids.clone());
-                    }
-                    AudioRequest::QueueRemove(indices) => {
-                        // sort indices then remove in descending order
-                        let mut mut_indices = indices.clone();
-                        mut_indices.sort();
-                        for index in mut_indices.iter().rev() {
-                            let index: usize = index.to_owned().try_into().unwrap();
-                            if index < queue_ids.len() {
-                                queue_ids.remove(index);
-                                queue.remove(index);
+                                        state_hint = mpv_set_index_or(&mpv, history.len(), true);
+                                        mpv_should_play(&mpv, true);
+
+                                        audio_state.queue = Some(ids_from_audiotracks(&queue));
+                                    } else {
+                                        mpv_stop(&mpv);
+                                    }
+                                }
+                                Err(e) => {
+                                    error!("mpv: HistoryJump got invalid index {index}: {e}");
+                                }
                             }
 
-                            audio_state.queue = Some(queue_ids.clone());
+                            write_audio_backend_state = true;
                         }
+                        AudioRequest::HistoryRemove => {
+                            mpv_empty_history(&mpv, history.len());
 
-                        write_audio_backend_state = true;
-                    }
-                    AudioRequest::HistoryJump(history_id) => {
-                        // TODO: What is proper behaviour?
-                        // Move current into history.
-                        // Move selected history_id into current.
-                        let id: usize = history_id.try_into().unwrap();
-                        if history.len() > id {
-                            // TODO: needs proper testing, this has code smell...
-                            if current_id != 0 {
-                                history_ids.push(current_id);
-                                history.push(current_location);
+                            history.clear();
+
+                            write_audio_backend_state = true;
+                            audio_state.history = Some(vec![]);
+                        }
+                        AudioRequest::Mute(new_mute) => {
+                            if let Err(e) = mpv.set_property("mute", new_mute) {
+                                error!("mpv: mute failed: {e}");
+                            } else {
+                                audio_state.is_muted = Some(new_mute);
                             }
-
-                            current_id = history_ids[id];
-                            current_location = history[id].clone();
-
-                            mediaplayer.set_media(
-                                &Media::new_path(&instance, current_location.clone()).unwrap(),
-                            );
-                            mediaplayer.play().unwrap();
-
-                            audio_state.current_track = Some(current_id);
-                            audio_state.queue = Some(queue_ids.clone());
-                            audio_state.history = Some(history_ids.clone());
-                            audio_state.position = Some(mediaplayer.get_time().unwrap_or_default());
-                        } else {
-                            mediaplayer.stop();
                         }
-
-                        write_audio_backend_state = true;
-                        audio_state.is_playing = Some(mediaplayer.is_playing());
-                    }
-                    AudioRequest::HistoryRemove => {
-                        history_ids = vec![];
-
-                        write_audio_backend_state = true;
-                        audio_state.history = Some(history_ids.clone());
-                    }
-                    AudioRequest::Mute(new_mute) => {
-                        mediaplayer.set_mute(new_mute);
-                        audio_state.is_muted = Some(new_mute);
-                    }
-                    AudioRequest::Volume(new_volume) => {
-                        match mediaplayer.set_volume(new_volume) {
-                            Ok(()) => {
+                        AudioRequest::Volume(new_volume) => {
+                            if let Err(e) = mpv.set_property("volume", new_volume as f64) {
+                                error!("mpv: volume failed: {e}");
+                            } else {
                                 volume = new_volume;
                                 audio_state.volume = Some(volume);
+                                debug!("{}", volume);
+                                write_audio_backend_state = true;
                             }
-                            Err(_error) => {}
                         }
-                        println!("{}", volume);
-                        write_audio_backend_state = true;
-                    }
-                    AudioRequest::Output(_index) => {
-                        // TODO: set output
-                    }
-                    AudioRequest::Seek(time) => {
-                        mediaplayer.set_time(time);
+                        AudioRequest::Output(_index) => {
+                            // TODO: set output
+                            write_audio_backend_state = true;
+                        }
+                        AudioRequest::Seek(time) => {
+                            // Absolute position, in ms (mpv_seek_position converts
+                            // to mpv's seconds internally).
+                            let _ = mpv_seek_position(&mpv, time as f64);
+                            write_audio_backend_state = true;
+                        }
+                        AudioRequest::Shuffle(new_shuffle) => {
+                            mpv_empty_queue(&mpv, shuffled_queue.len());
+                            create_shuffled_queue(&mut shuffled_queue, &queue, shuffle);
+                            mpv_append_files(&mpv, &shuffled_queue);
 
-                        // Workaround since set time on not yet played media fails
-                        if old_position != 0 {
-                            old_position = time;
+                            write_audio_backend_state = true;
+                            shuffle = new_shuffle;
+                            audio_state.shuffle_mode = Some(shuffle);
                         }
+                        AudioRequest::Repeat(new_repeat) => {
+                            mpv_set_repeat_mode(&mpv, &new_repeat);
+                            mpv_repeat_queue_fix(&mpv, &new_repeat, &queue, &current);
 
-                        if let Some(time) = mediaplayer.get_time() {
-                            audio_state.position = Some(time);
+                            write_audio_backend_state = true;
+                            repeat = new_repeat;
+                            audio_state.repeat_mode = Some(repeat.clone());
                         }
+                        AudioRequest::Init => {
+                            audio_state.is_muted = Some(mpv_is_muted(&mpv));
+                            audio_state.volume = Some(volume);
+                            //audio_state.output = Some(...);
+                            audio_state.shuffle_mode = Some(shuffle);
+                            audio_state.repeat_mode = Some(repeat.clone());
+                            audio_state.current_track = Some(current.id);
+                            audio_state.queue = Some(ids_from_audiotracks(&queue));
+                            audio_state.history = Some(ids_from_audiotracks(&history));
+                        }
+                    },
+                    Err(_) => {
+                        // receiving on an empty channel error
+                        //error!("Error: {e}");
                     }
-                    AudioRequest::Shuffle(new_shuffle) => {
-                        write_audio_backend_state = true;
-                        shuffle = new_shuffle;
-                    }
-                    AudioRequest::Repeat(new_repeat) => {
-                        write_audio_backend_state = true;
-                        repeat = new_repeat;
-                    }
-                    AudioRequest::Init => {
-                        // TODO: emit current audio state to frontend.
-                        // Also we should send queue_ids so the frontend can retrieve track data
-                        audio_state.is_playing = Some(mediaplayer.is_playing());
-                        audio_state.is_muted = Some(mediaplayer.get_mute().unwrap_or_default());
-                        audio_state.volume = Some(volume);
-                        audio_state.position = Some(mediaplayer.get_time().unwrap_or_default());
-                        audio_state.current_track = Some(current_id);
-                        audio_state.queue = Some(queue_ids.clone());
-                        audio_state.history = Some(history_ids.clone());
-                    }
-                },
-                Err(_) => {
-                    //eprintln!("Error: {}", e);
                 }
-            }
 
-            /*
-            AudioRequest::Play(datatype, vec_id, opt_index) => {
-                        /* TODO:
-                        This frontendevent should instead go to the db, which should then send an event to audio.
-
-                            based on datatype query the db for all entries in vec_id.
-                            For tracks, get the paths for all tracks in vec_id.
-                            For albums, get all tracks per album and insert them into the queue
-                            For playlists, get all tracks per playlist and insert them into the queue
-                        */
-
-                        /*current_index = 0;
-
-                        queue = vec![];
-                        // For each entry in the paths vector we need to do this:
-                        for path in paths.iter() {
-                            queue.append(&mut vec![Media::new_path(&instance, path).unwrap()]);
-                        }
-
-                        mediaplayer.set_media(&queue[current_index]);
-                        mediaplayer.play();*/
-                    }
-             */
-
-            /*AudioRequest::INFO => {
-                if current_index == queue.len() {
-                    println!(
-                        "Currently playing:\nNone\nPlaylist index: {}\n{:?}",
-                        current_index, queue_paths
-                    );
-                } else {
-                    let current_time =
-                        format_time(mediaplayer.get_time().unwrap_or_else(|| 0));
-                    let mut duration = format_time(0);
-
-                    if let Some(media) = mediaplayer.get_media() {
-                        duration = format_time(media.duration().unwrap_or_else(|| 0));
-                    }
-
-                    let mut metadata = "".to_string();
-                    if let Some(media) = mediaplayer.get_media() {
-                        metadata = get_metadata(media);
-                    }
-
-                    println!(
-                        "Currently playing:\n{}\n{} - {}\n{}\nPlaylist index: {}\n{:?}",
-                        queue_paths[current_index],
-                        current_time,
-                        duration,
-                        metadata,
-                        current_index,
-                        queue_paths
-                    );
-                }
-            }*/
-
-            match vlc_event {
-                Ok(result) => match result {
-                    Event::MediaPlayerEndReached => {
-                        println!("NEXT");
-                        // TOOD: Should we only increment if the user did not seek in the track?
-                        let _ = db_sender_audio
-                            .send(DBRequest::ListenedToTrack(current_id))
-                            .unwrap();
-
-                        if queue.len() > 0 || repeat != RepeatMode::RepeatNone {
-                            // TODO: needs proper testing, this has code smell...
-                            if current_id != 0 {
-                                history_ids.push(current_id);
-                                history.push(current_location.clone());
+                match media_request {
+                    Ok(result) => match result {
+                        MediaInterfaceRequest::PlayPause => {
+                            if current.id != 0 {
+                                let should_play = !mpv_is_playing(&mpv);
+                                let _ = mpv_should_play(&mpv, should_play);
+                                write_audio_backend_state = true;
+                                audio_state.is_playing = Some(should_play);
+                            } else {
+                                debug!("media_request: nothing to play/pause");
                             }
+                        }
+                        MediaInterfaceRequest::Next => {
+                            if !queue.is_empty() {
+                                state_hint = mpv_set_index_or(&mpv, history.len(), true);
+                            } else {
+                                mpv_stop(&mpv);
+                                state_hint = StateHint::Next;
+                                audio_state.current_track = Some(0);
+                                write_audio_backend_state = true;
+                            }
+                        }
+                        MediaInterfaceRequest::Prev => {
+                            if !history.is_empty() {
+                                state_hint = mpv_set_index_or(&mpv, history.len() - 1, false);
+                            } else {
+                                mpv_stop(&mpv);
+                                state_hint = StateHint::Prev;
+                                audio_state.current_track = Some(0);
+                                write_audio_backend_state = true;
+                            }
+                        }
+                        MediaInterfaceRequest::Seek(position_ms) => {
+                            let _ = mpv_seek_position(&mpv, position_ms as f64);
+                            write_audio_backend_state = true;
+                        }
+                        MediaInterfaceRequest::TrackChanged(track_id) => {
+                            // Request metadata for the new track from the database backend.
+                            if let Err(error) =
+                                db_sender_audio.send(DBRequest::MediaInterfaceMetadata(track_id))
+                            {
+                                error!(
+                                    "media_request: failed to send MediaInterfaceMetadata request: {error}"
+                                );
+                            }
+                        }
+                    },
+                    Err(_) => {
+                        // receiving on an empty channel error
+                    }
+                }
 
-                            match repeat {
-                                RepeatMode::RepeatNone => {}
-                                RepeatMode::RepeatQueue => {
-                                    queue_ids.push(current_id);
-                                    queue.push(current_location);
+                match mpv_event {
+                    Some(Ok(result)) => {
+                        match result {
+                            Event::StartFile => {
+                                debug!("StartFile");
+                                let title = mpv
+                                    .get_property::<String>("media-title")
+                                    .unwrap_or_default();
+                                debug!("mpv: start playing: {}", title);
+
+                                if let Some(pos) = mpv_get_playlist_pos(&mpv) {
+                                    debug!("Playlist Position: {pos}");
+                                    if current.id == 0 && pos != -1 {
+                                        match state_hint {
+                                            StateHint::Prev => {
+                                                current = history.pop().unwrap();
+                                                audio_state.history =
+                                                    Some(ids_from_audiotracks(&history));
+                                            }
+                                            _ => {
+                                                // None or Next
+                                                current = shuffled_queue.remove(0);
+                                                remove_track_by_id(&mut queue, current.id);
+                                                audio_state.queue =
+                                                    Some(ids_from_audiotracks(&queue));
+                                            }
+                                        }
+                                        audio_state.current_track = Some(current.id);
+                                        write_audio_backend_state = true;
+                                    }
+                                    mpv_repeat_queue_fix(&mpv, &repeat, &queue, &current);
                                 }
-                                RepeatMode::RepeatTrack => {
-                                    queue_ids.insert(0, current_id);
-                                    queue.insert(0, current_location);
+                            }
+                            Event::EndFile(_) => {
+                                debug!("EndFile");
+                                let location = match mpv.get_property::<String>("filename") {
+                                    Ok(name) => name,
+                                    _ => "".to_string(),
+                                };
+                                debug!("File: {}\nCurrent: {}", location, current.location);
+                                //mpv_print_playlist(&mpv);
+
+                                /*
+                                EndFile event handles updating:
+                                        queue, current_track, history
+
+                                      For previous it should always go back to the last track of the history.
+                                      No matter repeat or shuffle mode.
+                                      This will cause RepeatQueue to include this history track for the repetition.
+                                 */
+
+                                if let Some(pos) = mpv_get_playlist_pos(&mpv) {
+                                    debug!("Playlist Position: {pos}");
+                                    // TODO: Update current_track, history, queue
+                                    if pos == -1 {
+                                        match state_hint {
+                                            StateHint::Prev => {
+                                                // move current into queue, history should be empty
+                                                queue.insert(0, current.clone());
+                                                create_shuffled_queue(
+                                                    &mut shuffled_queue,
+                                                    &queue,
+                                                    shuffle,
+                                                );
+
+                                                if !history.is_empty() {
+                                                    error!(
+                                                        "pos = -1, hint = Prev, but history not empty...?"
+                                                    );
+                                                }
+                                                audio_state.queue =
+                                                    Some(ids_from_audiotracks(&queue));
+                                            }
+                                            _ => {
+                                                // Auto advance of mpv or next
+                                                // move current into history, queue should be empty
+                                                history.push(current.clone());
+
+                                                if !queue.is_empty() {
+                                                    error!(
+                                                        "pos = -1, hint = Next/None, but queue is not empty...?"
+                                                    );
+                                                }
+                                                audio_state.history =
+                                                    Some(ids_from_audiotracks(&history));
+                                            }
+                                        }
+                                        current = empty_track();
+                                        audio_state.current_track = Some(current.id);
+                                    } else {
+                                        match state_hint {
+                                            StateHint::Prev => {
+                                                // move current into queue, last in history into current
+                                                queue.insert(0, current.clone());
+                                                create_shuffled_queue(
+                                                    &mut shuffled_queue,
+                                                    &queue,
+                                                    shuffle,
+                                                );
+
+                                                if !history.is_empty() {
+                                                    current = history.pop().unwrap();
+                                                } else {
+                                                    current = empty_track();
+                                                }
+                                            }
+                                            _ => {
+                                                // Auto advance of mpv or next
+                                                // move current into history, first in queue into current
+                                                history.push(current.clone());
+
+                                                if !shuffled_queue.is_empty() {
+                                                    current = shuffled_queue.remove(0);
+                                                    remove_track_by_id(&mut queue, current.id);
+
+                                                    if repeat == RepeatMode::RepeatQueue {
+                                                        if let Some(old_current) = history.last() {
+                                                            mpv_empty_queue(&mpv, queue.len());
+                                                            queue.push(old_current.clone());
+                                                            create_shuffled_queue(
+                                                                &mut shuffled_queue,
+                                                                &queue,
+                                                                shuffle,
+                                                            );
+                                                            mpv_append_files(&mpv, &shuffled_queue);
+
+                                                            audio_state.queue =
+                                                                Some(ids_from_audiotracks(&queue));
+                                                        }
+                                                    }
+                                                } else {
+                                                    current = empty_track();
+                                                }
+                                            }
+                                        }
+                                        audio_state.current_track = Some(current.id);
+                                        audio_state.queue = Some(ids_from_audiotracks(&queue));
+                                        audio_state.history = Some(ids_from_audiotracks(&history));
+                                    }
+                                } else {
+                                    debug!("No playlist position to be found... ?");
+                                    audio_state.current_track = Some(0);
+                                }
+
+                                state_hint = StateHint::None;
+
+                                // EndFile always triggers write
+                                write_audio_backend_state = true;
+                            }
+                            Event::Shutdown => {
+                                debug!("mpv: mpv is shutting down");
+
+                                // Shutdown always triggers write
+                                write_audio_backend_state = true;
+                            }
+                            _ => {} // tick / property / reply / log events: not needed
+                        }
+                    }
+                    Some(Err(e)) => {
+                        error!("mpv: event failed: {e}")
+                    }
+                    None => {}
+                }
+
+                match db_data {
+                    Ok(result) => match result {
+                        DBData::Play(audiotracks) => {
+                            mpv_empty_queue(&mpv, queue.len());
+
+                            queue.clear();
+                            queue.extend(audiotracks);
+                            create_shuffled_queue(&mut shuffled_queue, &queue, shuffle);
+
+                            // Load the queue
+                            mpv_append_files(&mpv, &shuffled_queue);
+
+                            // Start playback
+                            state_hint = mpv_set_index_or(&mpv, history.len(), true);
+                            mpv_should_play(&mpv, true);
+
+                            write_audio_backend_state = true;
+                            audio_state.queue = Some(ids_from_audiotracks(&queue));
+                        }
+                        DBData::QueueInsert(audiotracks, opt_index) => {
+                            // TODO: cleaner would be to perform queue insertions using mpv command/property
+                            mpv_empty_queue(&mpv, queue.len());
+
+                            match opt_index {
+                                Some(index) => {
+                                    queue.splice(index..index, audiotracks);
+                                }
+                                None => {
+                                    queue.extend(audiotracks);
                                 }
                             }
 
-                            let mut shuffled_index: usize = 0;
+                            create_shuffled_queue(&mut shuffled_queue, &queue, shuffle);
+                            mpv_append_files(&mpv, &shuffled_queue);
 
-                            if shuffle && repeat != RepeatMode::RepeatTrack {
-                                shuffled_index = random_range(..queue.len());
-                            }
-
-                            current_id = queue_ids.remove(shuffled_index);
-                            current_location = queue.remove(shuffled_index);
-
-                            mediaplayer.set_media(
-                                &Media::new_path(&instance, current_location.clone()).unwrap(),
-                            );
-
-                            mediaplayer.play().unwrap();
-
-                            audio_state.queue = Some(queue_ids.clone());
-                        } else {
-                            if current_id != 0 {
-                                history_ids.push(current_id);
-                                history.push(current_location);
-                            }
-
-                            current_id = 0;
-                            current_location = "".to_string();
-
-                            mediaplayer.stop();
+                            write_audio_backend_state = true;
+                            audio_state.queue = Some(ids_from_audiotracks(&queue));
                         }
+                        DBData::AudioBackendRecover(
+                            opt_history_audiotracks,
+                            opt_current_audiotracks,
+                            opt_queue_audiotracks,
+                        ) => {
+                            if let Some(history_audiotracks) = opt_history_audiotracks {
+                                for audiotrack in history_audiotracks.iter() {
+                                    mpv_append_file(&mpv, &audiotrack);
+                                    history.push(audiotrack.clone());
+                                }
 
-                        write_audio_backend_state = true;
-                        audio_state.is_playing = Some(mediaplayer.is_playing());
-                        audio_state.current_track = Some(current_id);
-                        audio_state.history = Some(history_ids.clone());
+                                audio_state.history = Some(ids_from_audiotracks(&history));
+                            }
+
+                            if let Some(current_audiotracks) = opt_current_audiotracks {
+                                // Current audiotrack is vector with single entry by design
+                                mpv_append_file(&mpv, &current_audiotracks[0]);
+                                current = current_audiotracks[0].clone();
+
+                                audio_state.current_track = Some(current.id);
+                            }
+
+                            // Set the current track as active
+                            let _ = mpv_should_mute(&mpv, true);
+                            let _ = mpv_set_index(&mpv, history.len() as i64);
+                            mpv_should_play(&mpv, true);
+
+                            // Recover old playback position
+                            if let Some(position) = old_position {
+                                mpv_recover_oldposition(&mpv, position as f64);
+                                old_position = None;
+                            }
+                            // Ensure player is paused
+                            mpv_should_play(&mpv, false);
+                            mpv_should_mute(&mpv, false);
+
+                            if let Some(queue_audiotracks) = opt_queue_audiotracks {
+                                queue.extend(queue_audiotracks);
+                                create_shuffled_queue(&mut shuffled_queue, &queue, shuffle);
+                                mpv_append_files(&mpv, &queue);
+
+                                audio_state.queue = Some(ids_from_audiotracks(&queue));
+                            }
+
+                            mpv_set_repeat_mode(&mpv, &repeat);
+                        }
+                    },
+                    Err(_) => {
+                        // receiving on an empty channel error
+                        //error!("Error: {e}");
                     }
-                    _ => {}
-                },
-                Err(_) => {
-                    //eprintln!("Error: {}", e);
                 }
-            }
 
-            match db_data {
-                Ok(result) => match result {
-                    DBData::Play(audiotracks) => {
-                        queue = vec![];
-                        queue_ids = vec![];
-
-                        for audiotrack in audiotracks.iter() {
-                            queue.push(audiotrack.location.clone());
-                            queue_ids.push(audiotrack.id);
-                        }
-
-                        if current_id != 0 {
-                            history_ids.push(current_id);
-                            history.push(current_location);
-                        }
-
-                        let mut shuffled_index: usize = 0;
-
-                        // TODO: correct? repeat track would not play from new tracks...
-                        if shuffle && repeat != RepeatMode::RepeatTrack {
-                            shuffled_index = random_range(..queue.len());
-                        }
-
-                        current_id = queue_ids.remove(shuffled_index);
-                        current_location = queue.remove(shuffled_index);
-
-                        // Workaround, play otherwise tries to use old_position
-                        old_position = 0;
-
-                        mediaplayer.set_media(
-                            &Media::new_path(&instance, current_location.clone()).unwrap(),
-                        );
-                        let _ = mediaplayer.play();
-
-                        write_audio_backend_state = true;
-                        audio_state.is_playing = Some(mediaplayer.is_playing());
-                        audio_state.current_track = Some(current_id);
-                        audio_state.queue = Some(queue_ids.clone());
-                        audio_state.history = Some(history_ids.clone());
-                    }
-                    DBData::QueueInsert(audiotracks, opt_index) => {
-                        /*
-                        TODO:
-                        Requires update of current_index to point to the same track as before.
-                        The index only changes in the case where something is inserted before the current track,
-                        which only is true for opt_index <= current_index.
-                         */
-
-                        if let Some(index) = opt_index {
-                            for (audioindex, audiotrack) in audiotracks.iter().enumerate() {
-                                queue.insert(index + audioindex, audiotrack.location.clone());
-                                queue_ids.insert(index + audioindex, audiotrack.id);
-                            }
-                        } else {
-                            // Without an index, just append the tracks
-                            for audiotrack in audiotracks.iter() {
-                                queue.push(audiotrack.location.clone());
-                                queue_ids.push(audiotrack.id);
-                            }
-                        }
-
-                        write_audio_backend_state = true;
-                        audio_state.queue = Some(queue_ids.clone());
-                    }
-                    DBData::AudioBackendRecover(opt_history_audiotracks, opt_queue_audiotracks) => {
-                        if let Some(history_audiotracks) = opt_history_audiotracks {
-                            for audiotrack in history_audiotracks.iter() {
-                                history.push(audiotrack.location.clone());
-                                history_ids.push(audiotrack.id);
-                            }
-                            audio_state.history = Some(history_ids.clone());
-                        }
-                        if let Some(queue_audiotracks) = opt_queue_audiotracks {
-                            for audiotrack in queue_audiotracks.iter() {
-                                queue.push(audiotrack.location.clone());
-                                queue_ids.push(audiotrack.id);
-                            }
-                            audio_state.queue = Some(queue_ids.clone());
-                        }
-                    }
-                },
-                Err(_) => {
-                    //eprintln!("Error: {}", e);
-                }
-            }
-
-            // Not required for every action, but for many
-            if write_audio_backend_state {
-                let audio_backend_state = AudioBackendState {
-                    volume: volume,
-                    position: mediaplayer.get_time().unwrap_or_default(),
-                    shuffle_mode: shuffle,
-                    repeat_mode: repeat.clone(),
-                    current_id: current_id,
-                    current_location: current_location.clone(),
-                    queue: queue_ids.clone(),
-                    history: history_ids.clone(),
+                let playback_position = match mpv_playback_time(&mpv) {
+                    Some(time) => time,
+                    None => 0,
                 };
-                set_audio_backend_state(
-                    &audio_backend_state_name,
-                    &audio_backend_state_path,
-                    audio_backend_state,
-                );
+
+                // Not required for every action, but for many
+                if write_audio_backend_state {
+                    let audio_backend_state = AudioBackendState {
+                        volume: volume,
+                        position: playback_position,
+                        shuffle_mode: shuffle,
+                        repeat_mode: repeat.clone(),
+                        current: current.id,
+                        queue: ids_from_audiotracks(&queue),
+                        history: ids_from_audiotracks(&history),
+                    };
+                    set_audio_backend_state(
+                        &audio_backend_state_name,
+                        &audio_backend_state_path,
+                        audio_backend_state,
+                    );
+                }
+
+                audio_state.is_playing = Some(mpv_is_playing(&mpv));
+                audio_state.position = Some(playback_position);
+
+                // Notify the media metadata interface about track and playback changes.
+                if let Some(current_track) = audio_state.current_track {
+                    if current_track != last_notified_track {
+                        last_notified_track = current_track;
+                        let _ = media_track_sender
+                            .send(MediaInterfaceChanges::TrackChanged(current_track));
+                    }
+                }
+                if let Some(is_playing) = audio_state.is_playing {
+                    if Some(is_playing) != last_notified_playing {
+                        last_notified_playing = Some(is_playing);
+                        let _ = media_track_sender
+                            .send(MediaInterfaceChanges::PlaybackChanged(is_playing));
+                    }
+                }
+                // Notify the media metadata interface about position changes, at most once per second.
+                if playback_position != last_notified_position {
+                    last_notified_position = playback_position;
+                    let _ = media_track_sender
+                        .send(MediaInterfaceChanges::PositionChanged(playback_position));
+                }
+
+                let _ = app.emit("audio_state", audio_state).unwrap();
             }
-
-            audio_state.shuffle_mode = Some(shuffle);
-            audio_state.repeat_mode = Some(repeat.clone());
-            audio_state.is_playing = Some(mediaplayer.is_playing());
-            /*
-            TODO:
-            once events are unified this will not regularly update position in frontend.
-            Frontend needs to run own timer and resync whenever new message comes in.
-            On the other hand, unified events should be able to make audio backend more responsive.
-             */
-            audio_state.position = Some(mediaplayer.get_time().unwrap_or_default());
-
-            // Workaround to make sure we recover old playback position
-            if old_position != 0 {
-                mediaplayer.set_time(old_position);
-                audio_state.position = Some(old_position);
-            }
-
-            let _ = app.emit("audio_state", audio_state).unwrap();
         }
     });
 }

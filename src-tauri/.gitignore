@@ -6,4 +6,7 @@
 # will have schema files for capabilities auto-completion
 /gen/schemas
 
-/vlc
+# Ignore build artifacts
+/mpv/macos/lib
+/mpv/windows/lib
+/mpv/windows/unpack
