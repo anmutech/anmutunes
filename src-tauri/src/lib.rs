@@ -155,10 +155,13 @@ pub fn run() {
     let mut builder = tauri::Builder::default();
     builder = builder.plugin(tauri_logger);
 
-    // TODO:
-    // Earlier issue causing the window to change size on fractionally scaled GNOME seems gone.
-    // However, upon reopening the window does resume with default size on GNOME and KDE.
-    builder = builder.plugin(tauri_plugin_window_state::Builder::new().build());
+    #[cfg(not(target_os = "linux"))]
+    {
+        // TODO:
+        // Restoring window state works on GNOME and KDE,
+        // but on fractional scaling on GNOME causes issue of window getting smaller on reopen
+        builder = builder.plugin(tauri_plugin_window_state::Builder::new().build());
+    }
 
     builder
         .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
