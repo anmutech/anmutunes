@@ -717,7 +717,7 @@ pub fn create_player_instance(
                         }
                         AudioRequest::Shuffle(new_shuffle) => {
                             mpv_empty_queue(&mpv, shuffled_queue.len());
-                            create_shuffled_queue(&mut shuffled_queue, &queue, shuffle);
+                            create_shuffled_queue(&mut shuffled_queue, &queue, new_shuffle);
                             mpv_append_files(&mpv, &shuffled_queue);
 
                             write_audio_backend_state = true;
@@ -1042,7 +1042,7 @@ pub fn create_player_instance(
                             if let Some(queue_audiotracks) = opt_queue_audiotracks {
                                 queue.extend(queue_audiotracks);
                                 create_shuffled_queue(&mut shuffled_queue, &queue, shuffle);
-                                mpv_append_files(&mpv, &queue);
+                                mpv_append_files(&mpv, &shuffled_queue);
 
                                 audio_state.queue = Some(ids_from_audiotracks(&queue));
                             }
