@@ -7,7 +7,9 @@ use rand::seq::SliceRandom;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -225,7 +227,7 @@ fn mpv_is_playing(mpv: &Mpv) -> bool {
 
 fn mpv_is_muted(mpv: &Mpv) -> bool {
     return match mpv.get_property::<bool>("mute") {
-        Ok(is_paused) => !is_paused,
+        Ok(is_muted) => is_muted,
         Err(e) => {
             error!("mpv: get mute failed: {e}");
             false
@@ -389,12 +391,8 @@ pub fn create_player_instance(
     db_sender_audio: Sender<DBRequest>,
     media_receiver: Receiver<MediaInterfaceRequest>,
     media_track_sender: Sender<MediaInterfaceChanges>,
-) {
-    /*
-    TODO:
-    Detect when anmutunes gets terminated.
-    In a graceful shutdown, store play position of track.
-     */
+    shutdown_flag: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         loop {
             // MPV thread
@@ -496,6 +494,27 @@ pub fn create_player_instance(
             let mut last_notified_position: i64 = -1;
 
             loop {
+                if shutdown_flag.load(Ordering::SeqCst) {
+                    println!("Audio backend received shutdown flag");
+                    let playback_position = mpv_playback_time(&mpv).unwrap_or(0);
+                    let _ = mpv_should_play(&mpv, false);
+                    let audio_backend_state = AudioBackendState {
+                        volume,
+                        position: playback_position,
+                        shuffle_mode: shuffle,
+                        repeat_mode: repeat.clone(),
+                        current: current.id,
+                        queue: ids_from_audiotracks(&queue),
+                        history: ids_from_audiotracks(&history),
+                    };
+                    set_audio_backend_state(
+                        &audio_backend_state_name,
+                        &audio_backend_state_path,
+                        audio_backend_state,
+                    );
+                    return;
+                }
+
                 // Wait for mediaplayer event or user input
                 let mpv_event = mpv.wait_event(0.05);
                 let audio_request = audio_receiver.try_recv();
@@ -1088,5 +1107,5 @@ pub fn create_player_instance(
                 let _ = app.emit("audio_state", audio_state).unwrap();
             }
         }
-    });
+    })
 }

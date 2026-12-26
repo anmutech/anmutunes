@@ -13,9 +13,11 @@ use crate::defs::{
 };
 use crate::media_control::create_media_control;
 use log::{debug, error};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::sync::{mpsc, mpsc::Sender};
-use tauri::{AppHandle, Emitter};
+use std::sync::{mpsc, mpsc::Sender, Arc};
+use std::thread::{self, JoinHandle};
+use tauri::{AppHandle, Emitter, Manager};
 
 #[tauri::command]
 fn audiorequest(audio_sender: tauri::State<Mutex<Sender<AudioRequest>>>, request: AudioRequest) {
@@ -127,6 +129,31 @@ fn configrequest(
     }
 }
 
+fn spawn_shutdown_coordinator(
+    app: AppHandle,
+    shutdown_flag: Arc<AtomicBool>,
+    shutdown_receiver: mpsc::Receiver<()>,
+    workers: Vec<JoinHandle<()>>,
+) {
+    let _ = thread::spawn(move || {
+        if shutdown_receiver.recv().is_err() {
+            return;
+        }
+
+        shutdown_flag.store(true, Ordering::SeqCst);
+
+        for worker in workers {
+            if worker.join().is_err() {
+                error!("Selected backend worker panicked during shutdown");
+            }
+        }
+
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.destroy();
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let tauri_logger = if tauri::is_dev() {
@@ -150,6 +177,9 @@ pub fn run() {
     let (media_metadata_sender, media_metadata_receiver) =
         mpsc::channel::<MediaInterfaceMetadata>();
     let (media_track_sender, media_track_receiver) = mpsc::channel::<MediaInterfaceChanges>();
+    let (shutdown_sender, shutdown_receiver) = mpsc::channel::<()>();
+    let shutdown_sender_for_events = shutdown_sender.clone();
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
 
     // Create builder and add logger
     let mut builder = tauri::Builder::default();
@@ -163,6 +193,14 @@ pub fn run() {
         builder = builder.plugin(tauri_plugin_window_state::Builder::new().build());
     }
 
+    // Allow backend threads to shutdown gracefully
+    builder = builder.on_window_event(move |_window, event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = shutdown_sender_for_events.send(());
+        }
+    });
+
     builder
         .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
         .plugin(tauri_plugin_opener::init())
@@ -170,6 +208,7 @@ pub fn run() {
         .manage(Mutex::new(audio_sender.clone()))
         .manage(Mutex::new(db_sender))
         .setup(move |app| {
+            let mut selected_workers = Vec::new();
             match load_or_setup_config_path(app.handle().clone()) {
                 Ok(config_path) => {
                     match get_config(config_path.clone()) {
@@ -181,14 +220,15 @@ pub fn run() {
                                 media_metadata_sender.clone(),
                                 config_state,
                             );
-                            create_player_instance(
+                            selected_workers.push(create_player_instance(
                                 app.handle().clone(),
                                 audio_receiver,
                                 data_receiver,
                                 db_sender_audio,
                                 media_receiver,
                                 media_track_sender.clone(),
-                            );
+                                shutdown_flag.clone(),
+                            ));
                             create_media_control(
                                 app.handle().clone(),
                                 media_sender,
@@ -199,17 +239,9 @@ pub fn run() {
                         Err(error) => {
                             // TODO: notify user that config has been reset to default
                             // TODO: move old config to config.json.bkp
-                            println!("{}", error);
+                            error!("{}", error);
                             match create_config(config_path.clone()) {
                                 Ok(config_state) => {
-                                    create_player_instance(
-                                        app.handle().clone(),
-                                        audio_receiver,
-                                        data_receiver,
-                                        db_sender_audio,
-                                        media_receiver,
-                                        media_track_sender.clone(),
-                                    );
                                     create_sqlite_instance(
                                         app.handle().clone(),
                                         db_receiver,
@@ -217,6 +249,15 @@ pub fn run() {
                                         media_metadata_sender.clone(),
                                         config_state,
                                     );
+                                    selected_workers.push(create_player_instance(
+                                        app.handle().clone(),
+                                        audio_receiver,
+                                        data_receiver,
+                                        db_sender_audio,
+                                        media_receiver,
+                                        media_track_sender.clone(),
+                                        shutdown_flag.clone(),
+                                    ));
                                     create_media_control(
                                         app.handle().clone(),
                                         media_sender,
@@ -236,6 +277,13 @@ pub fn run() {
                     error!("{}", error.to_string());
                 }
             }
+
+            spawn_shutdown_coordinator(
+                app.handle().clone(),
+                shutdown_flag.clone(),
+                shutdown_receiver,
+                selected_workers,
+            );
 
             return Ok(());
         })
