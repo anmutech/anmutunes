@@ -11,28 +11,32 @@
     "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
     "tauri": "tauri"
   },
-  "license": "MIT",
+  "license": "GPL-3.0-only",
   "dependencies": {
     "@jaames/iro": "^5.5.2",
-    "@lucide/svelte": "^0.545.0",
-    "@tauri-apps/api": "^2",
-    "@tauri-apps/plugin-log": "^2.7.1",
-    "@tauri-apps/plugin-opener": "^2.5.2",
-    "@tauri-apps/plugin-os": "^2.3.2",
-    "@tauri-apps/plugin-window-state": "^2.4.1",
-    "i18next": "^25.7.1",
-    "i18next-browser-languagedetector": "^8.2.0"
+    "@lucide/svelte": "^1.96.0",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-log": "^2.10.2",
+    "@tauri-apps/plugin-opener": "^2.7.3",
+    "@tauri-apps/plugin-os": "^2.4.0",
+    "@tauri-apps/plugin-window-state": "^2.5.1",
+    "i18next": "^27.2.17",
+    "i18next-browser-languagedetector": "^8.3.2"
   },
   "devDependencies": {
-    "@humanspeak/svelte-virtual-list": "^0.3.5",
-    "@sveltejs/adapter-static": "^3.0.6",
-    "@sveltejs/kit": "^2.9.0",
-    "@sveltejs/vite-plugin-svelte": "^5.0.0",
-    "@tauri-apps/cli": "^2",
-    "svelte": "^5.0.0",
-    "svelte-check": "^4.0.0",
-    "svelte-dnd-action": "^0.9.67",
-    "typescript": "~5.6.2",
-    "vite": "^6.0.3"
+    "@humanspeak/svelte-virtual-list": "^0.5.16",
+    "@sveltejs/adapter-static": "^4.0.2",
+    "@sveltejs/kit": "^3.7.0",
+    "@sveltejs/ts-content-mapper": "^0.2.2",
+    "@sveltejs/vite-plugin-svelte": "^7.4.0",
+    "@tauri-apps/cli": "^2.13.1",
+    "svelte": "^5.63.0",
+    "svelte-check": "^4.8.2",
+    "svelte-dnd-action": "^0.9.82",
+    "typescript": "~7.1.2",
+    "vite": "^8.4.6"
+  },
+  "allowScripts": {
+    "esbuild@0.25.12": true
   }
 }

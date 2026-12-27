@@ -2,12 +2,12 @@
 use crate::defs::{Image, Meta};
 use std::{fs::File, path::Path};
 //use symphonia::core::formats::{Cue, FormatOptions, Track};
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::MediaSourceStream;
 //use symphonia::core::meta::{ColorMode, MetadataOptions, Tag, Value, Visual};
 use symphonia::core::meta::{ColorMode, StandardVisualKey, Visual};
-use symphonia::core::meta::{MetadataOptions, Tag};
-use symphonia::core::probe::{Hint, ProbeResult};
+use symphonia::core::meta::{MetadataOptions, StandardTag, Tag};
+use symphonia::core::formats::probe::Hint;
 //use symphonia::core::units::TimeBase;
 
 /*
@@ -224,7 +224,7 @@ fn get_meta_cover(visuals: &[Visual]) -> Option<Image> {
         if let Some(index) = cover_index {
             let visual = &visuals[index];
             let cover: Image = Image {
-                media_type: visual.media_type.clone(),
+                media_type: visual.media_type.clone().unwrap_or_default(),
                 data: visual.data.clone().into_vec(),
             };
 
@@ -268,67 +268,67 @@ fn get_meta_cover(visuals: &[Visual]) -> Option<Image> {
 fn fill_meta_tags(mut meta: Meta, tags: &[Tag]) -> Meta {
     if !tags.is_empty() {
         // Print tags with a standard tag key first, these are the most common tags.
-        for tag in tags.iter().filter(|tag| tag.is_known()) {
-            if let Some(std_key) = tag.std_key {
-                match format!("{:?}", std_key).as_str() {
-                    "TrackTitle" => {
-                        meta.name = Some(tag.value.to_string());
+        for tag in tags.iter().filter(|tag| tag.has_std_tag()) {
+            if let Some(std_key) = tag.std.as_ref() {
+                match std_key {
+                    StandardTag::TrackTitle(_) => {
+                        meta.name = Some(tag.raw.value.to_string());
                     }
-                    "Artist" => {
-                        meta.artist = Some(tag.value.to_string());
+                    StandardTag::Artist(_) => {
+                        meta.artist = Some(tag.raw.value.to_string());
                     }
-                    "AlbumArtist" => {
-                        meta.album_artist = Some(tag.value.to_string());
+                    StandardTag::AlbumArtist(_) => {
+                        meta.album_artist = Some(tag.raw.value.to_string());
                     }
-                    "Composer" => {
-                        meta.composer = Some(tag.value.to_string());
+                    StandardTag::Composer(_) => {
+                        meta.composer = Some(tag.raw.value.to_string());
                     }
-                    "Album" => {
-                        meta.album = Some(tag.value.to_string());
+                    StandardTag::Album(_) => {
+                        meta.album = Some(tag.raw.value.to_string());
                     }
-                    "Genre" => {
-                        meta.genre = Some(tag.value.to_string());
+                    StandardTag::Genre(_) => {
+                        meta.genre = Some(tag.raw.value.to_string());
                     }
-                    "DiscNumber" => {
-                        match tag.value.to_string().parse::<i64>() {
+                    StandardTag::DiscNumber(_) => {
+                        match tag.raw.value.to_string().parse::<i64>() {
                             Ok(value) => {
                                 meta.disc_number = Some(value);
                             }
                             Err(_error) => {}
                         };
                     }
-                    "DiscTotal" => {
-                        match tag.value.to_string().parse::<i64>() {
+                    StandardTag::DiscTotal(_) => {
+                        match tag.raw.value.to_string().parse::<i64>() {
                             Ok(value) => {
                                 meta.disc_count = Some(value);
                             }
                             Err(_error) => {}
                         };
                     }
-                    "TrackNumber" => {
-                        match tag.value.to_string().parse::<i64>() {
+                    StandardTag::TrackNumber(_) => {
+                        match tag.raw.value.to_string().parse::<i64>() {
                             Ok(value) => {
                                 meta.track_number = Some(value);
                             }
                             Err(_error) => {}
                         };
                     }
-                    "TrackTotal" => {
-                        match tag.value.to_string().parse::<i64>() {
+                    StandardTag::TrackTotal(_) => {
+                        match tag.raw.value.to_string().parse::<i64>() {
                             Ok(value) => {
                                 meta.track_count = Some(value);
                             }
                             Err(_error) => {}
                         };
                     }
-                    "Date" => {
+                    StandardTag::RecordingDate(_) | StandardTag::ReleaseDate(_) | StandardTag::OriginalReleaseDate(_) => {
                         // TODO: get release date and year for meta
                         /*
                         year: None,  // tags[11]
                         release_date: None, // tags[11]
                         [11] Date                         : 2025-08-22
                         */
-                        meta.release_date = Some(tag.value.to_string());
+                        meta.release_date = Some(tag.raw.value.to_string());
                     }
                     _ => {}
                 }
@@ -346,7 +346,7 @@ fn fill_meta_tags(mut meta: Meta, tags: &[Tag]) -> Meta {
     return meta;
 }
 
-fn get_meta(probed: &mut ProbeResult) -> Meta {
+fn get_meta(format: &mut Box<dyn FormatReader + '_>) -> Meta {
     let mut meta: Meta = Meta {
         name: None,         // tags[02]
         artist: None,       // check Artists table, create new if not existing from tags[05]
@@ -423,25 +423,19 @@ fn get_meta(probed: &mut ProbeResult) -> Meta {
     |                      [01] Description                  :
     :
      */
-    let tracks = probed.format.tracks();
+    let tracks = format.tracks();
     if !tracks.is_empty() {
         for track in tracks.iter() {
-            let params = &track.codec_params;
+            let Some(params) = track.codec_params.as_ref().and_then(|params| params.audio()) else {
+                continue;
+            };
 
-            if let Some(codec) = symphonia::default::get_codecs().get_codec(params.codec) {
-                meta.kind = Some(codec.long_name.to_string());
+            if let Some(codec) = symphonia::default::get_codecs().get_audio_decoder(params.codec) {
+                meta.kind = Some(codec.codec.info.long_name.to_string());
             }
 
             if let Some(sample_rate) = params.sample_rate {
                 meta.sample_rate = Some(sample_rate as i64);
-            }
-
-            if let Some(n_frames) = params.n_frames {
-                if let Some(tb) = params.time_base {
-                    let time = tb.calc_time(n_frames);
-                    let ms = f64::from((time.seconds) as u32) + time.frac;
-                    meta.total_time = Some((ms * 1000.0).round() as i64);
-                }
             }
 
             if let Some(bits_per_sample) = params.bits_per_sample {
@@ -450,23 +444,20 @@ fn get_meta(probed: &mut ProbeResult) -> Meta {
                 }
             }
 
+            if let (Some(time_base), Some(duration)) = (track.time_base, track.duration) {
+                if let Some(time) = time_base.calc_duration(duration) {
+                    meta.total_time = Some((time.as_secs_f64() * 1000.0).round() as i64);
+                }
+            }
+
             // We do not allow multiple tracks in one file
             break;
         }
     }
 
-    if let Some(metadata_rev) = probed.format.metadata().current() {
-        meta = fill_meta_tags(meta, metadata_rev.tags());
-        meta.cover = get_meta_cover(metadata_rev.visuals());
-
-        // Warn that certain tags are preferred.
-        if probed.metadata.get().as_ref().is_some() {
-            println!("tags that are part of the container format are preferentially printed.");
-            println!("not printing additional tags that were found while probing.");
-        }
-    } else if let Some(metadata_rev) = probed.metadata.get().as_ref().and_then(|m| m.current()) {
-        meta = fill_meta_tags(meta, metadata_rev.tags());
-        meta.cover = get_meta_cover(metadata_rev.visuals());
+    if let Some(metadata_rev) = format.metadata().skip_to_latest() {
+        meta = fill_meta_tags(meta, &metadata_rev.media.tags);
+        meta.cover = get_meta_cover(&metadata_rev.media.visuals);
     }
 
     return meta;
@@ -513,9 +504,7 @@ pub fn extract_metadata(path: &Path) -> Option<Meta> {
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
     // Use the default options for format readers other than for gapless playback.
-    let format_opts = FormatOptions {
-        ..Default::default()
-    };
+    let format_opts = FormatOptions::default();
 
     // Use the default options for metadata readers.
     let metadata_opts: MetadataOptions = Default::default();
@@ -532,10 +521,10 @@ pub fn extract_metadata(path: &Path) -> Option<Meta> {
     }
 
     // Probe the media source stream for metadata and get the format reader.
-    match symphonia::default::get_probe().format(&hint, mss, &format_opts, &metadata_opts) {
-        Ok(mut probed) => {
-            //print_format(path, &mut probed);
-            return Some(get_meta(&mut probed));
+    match symphonia::default::get_probe().probe(&hint, mss, format_opts, metadata_opts) {
+        Ok(mut format) => {
+            //print_format(path, &mut format);
+            return Some(get_meta(&mut format));
         }
         Err(_err) => {
             // The input was not supported by any format reader.

@@ -333,18 +333,18 @@ fn extract_tracks_and_playlists(xml_path_string: String, conn: &Connection) {
                 if extract {
                     extract = false;
 
-                    if str::from_utf8(e.name().as_ref()).unwrap() == "dict" && found_tracks {
+                    if e.name().as_ref() == "dict" && found_tracks {
                         extract_and_insert_tracks(&mut reader, &mut depth, conn);
                         found_tracks = false;
                     }
 
-                    if str::from_utf8(e.name().as_ref()).unwrap() == "array" && found_playlists {
+                    if e.name().as_ref() == "array" && found_playlists {
                         extract_and_insert_playlists(&mut reader, &mut depth, conn);
                         found_playlists = false;
                     }
                 }
 
-                if depth == 2 && str::from_utf8(e.name().as_ref()).unwrap() == "key" {
+                if depth == 2 && e.name().as_ref() == "key" {
                     is_tracks_or_playlist_depth = true;
                 } else if depth != 2 {
                     is_tracks_or_playlist_depth = false;
@@ -353,11 +353,11 @@ fn extract_tracks_and_playlists(xml_path_string: String, conn: &Connection) {
             }
             Ok(Event::Text(e)) => {
                 if is_tracks_or_playlist_depth {
-                    if e.decode().unwrap().into_owned() == "Tracks" {
+                    if e.as_ref().to_string() == "Tracks" {
                         println!("Found Tracks at depth: {}", depth);
                         found_tracks = true;
                     }
-                    if e.decode().unwrap().into_owned() == "Playlists" {
+                    if e.as_ref().to_string() == "Playlists" {
                         println!("Found Playlists at depth: {}", depth);
                         found_playlists = true;
                     }
@@ -366,7 +366,7 @@ fn extract_tracks_and_playlists(xml_path_string: String, conn: &Connection) {
             Ok(Event::End(e)) => {
                 depth -= 1;
                 if is_tracks_or_playlist_depth
-                    && str::from_utf8(e.name().as_ref()).unwrap() == "key"
+                    && e.name().as_ref() == "key"
                     && (found_tracks || found_playlists)
                 {
                     extract = true;
@@ -411,10 +411,10 @@ fn extract_and_insert_tracks(
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => {
                 *depth += 1;
-                if str::from_utf8(e.name().as_ref()).unwrap() == "key" {
+                if e.name().as_ref() == "key" {
                     next_is_id = true;
                 }
-                if str::from_utf8(e.name().as_ref()).unwrap() == "dict" && next_dict_is_track {
+                if e.name().as_ref() == "dict" && next_dict_is_track {
                     next_dict_is_track = false;
 
                     if let Some(track) = extract_track(reader, depth, &current_track_id, conn) {
@@ -425,7 +425,7 @@ fn extract_and_insert_tracks(
             Ok(Event::Text(e)) => {
                 if next_is_id {
                     next_is_id = false;
-                    current_track_id = e.decode().unwrap().into_owned();
+                    current_track_id = e.as_ref().to_string();
                     /*println!("track id: {}", current_track_id);*/
                     next_dict_is_track = true;
                 }
@@ -510,7 +510,7 @@ fn extract_track(
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => {
                 *depth += 1;
-                if str::from_utf8(e.name().as_ref()).unwrap() == "key" {
+                if e.name().as_ref() == "key" {
                     next_is_key = true;
                     next_is_value = false;
                 }
@@ -521,7 +521,7 @@ fn extract_track(
             Ok(Event::Empty(e)) => {
                 if next_is_value {
                     match current_key.as_str() {
-                        "Purchased" => match str::from_utf8(e.name().as_ref()).unwrap() {
+                        "Purchased" => match e.name().as_ref() {
                             "true" => {
                                 track.purchased = 1;
                             }
@@ -530,7 +530,7 @@ fn extract_track(
                             }
                             _ => {}
                         },
-                        "Has Video" => match str::from_utf8(e.name().as_ref()).unwrap() {
+                        "Has Video" => match e.name().as_ref() {
                             "true" => {
                                 track.has_video = 1;
                             }
@@ -539,7 +539,7 @@ fn extract_track(
                             }
                             _ => {}
                         },
-                        "HD" => match str::from_utf8(e.name().as_ref()).unwrap() {
+                        "HD" => match e.name().as_ref() {
                             "true" => {
                                 track.hd = 1;
                             }
@@ -548,7 +548,7 @@ fn extract_track(
                             }
                             _ => {}
                         },
-                        "Music Video" => match str::from_utf8(e.name().as_ref()).unwrap() {
+                        "Music Video" => match e.name().as_ref() {
                             "true" => {
                                 track.music_video = 1;
                             }
@@ -570,7 +570,7 @@ fn extract_track(
                     The special char is stripped of the "&" and ";" and can only be decoded with resolve_char_ref().
                      */
 
-                    let text = &e.decode().unwrap().into_owned();
+                    let text = &e.as_ref().to_string();
 
                     if let Ok(escaped) = unescape(&text) {
                         current_text.push_str(&escaped);
@@ -582,7 +582,7 @@ fn extract_track(
                     }
                 }
                 if next_is_key {
-                    current_key = e.decode().unwrap().into_owned().to_string();
+                    current_key = e.as_ref().to_string();
                 }
             }
             Ok(Event::GeneralRef(e)) => {
@@ -596,10 +596,10 @@ fn extract_track(
 
                     if let Some(text) = e.resolve_char_ref().unwrap() {
                         current_text.push(text);
-                    } else if let Ok(escaped) = unescape(&e.decode().unwrap().into_owned()) {
+                    } else if let Ok(escaped) = unescape(&e.as_ref().to_string()) {
                         current_text.push_str(&escaped);
                     } else {
-                        let extended = format!("&{};", &e.decode().unwrap().into_owned());
+                        let extended = format!("&{};", &e.as_ref().to_string());
                         if let Ok(escaped) = unescape(&extended) {
                             current_text.push_str(&escaped);
                         }
@@ -1072,7 +1072,7 @@ fn extract_and_insert_playlists(
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => {
                 *depth += 1;
-                if str::from_utf8(e.name().as_ref()).unwrap() == "dict" {
+                if e.name().as_ref() == "dict" {
                     if let Some(playlist) = extract_playlist(reader, depth, conn) {
                         insert_playlist(conn, playlist, true);
                     }
@@ -1118,13 +1118,13 @@ fn extract_playlist(
                     next_start_is_value = true;
                     next_is_value = true;
                 }
-                if str::from_utf8(e.name().as_ref()).unwrap() == "key" {
+                if e.name().as_ref() == "key" {
                     next_is_key = true;
                     next_is_value = false;
                 }
                 if next_is_value
                     && current_key.as_str() == "Playlist Items"
-                    && str::from_utf8(e.name().as_ref()).unwrap() == "array"
+                    && e.name().as_ref() == "array"
                 {
                     next_is_value = false;
                     playlist.tracks = extract_playlist_tracks(reader, depth, conn);
@@ -1135,7 +1135,7 @@ fn extract_playlist(
                     next_is_value = false;
 
                     match current_key.as_str() {
-                        "Master" => match str::from_utf8(e.name().as_ref()).unwrap() {
+                        "Master" => match e.name().as_ref() {
                             "true" => {
                                 playlist.master = 1;
                             }
@@ -1144,7 +1144,7 @@ fn extract_playlist(
                             }
                             _ => {}
                         },
-                        "Visible" => match str::from_utf8(e.name().as_ref()).unwrap() {
+                        "Visible" => match e.name().as_ref() {
                             "true" => {
                                 playlist.visible = 1;
                             }
@@ -1153,7 +1153,7 @@ fn extract_playlist(
                             }
                             _ => {}
                         },
-                        "All Items" => match str::from_utf8(e.name().as_ref()).unwrap() {
+                        "All Items" => match e.name().as_ref() {
                             "true" => {
                                 playlist.all_items = 1;
                             }
@@ -1162,7 +1162,7 @@ fn extract_playlist(
                             }
                             _ => {}
                         },
-                        "Folder" => match str::from_utf8(e.name().as_ref()).unwrap() {
+                        "Folder" => match e.name().as_ref() {
                             "true" => {
                                 playlist.folder = 1;
                             }
@@ -1181,45 +1181,38 @@ fn extract_playlist(
 
                     match current_key.as_str() {
                         "Playlist ID" => {
-                            playlist.orig_playlist_id = i64::from_str_radix(
-                                &e.decode().unwrap().into_owned().to_string(),
-                                10,
-                            )
-                            .unwrap();
+                            playlist.orig_playlist_id =
+                                i64::from_str_radix(&e.as_ref().to_string(), 10).unwrap();
                         }
                         "Name" => {
-                            playlist.name = e.decode().unwrap().into_owned().to_string();
+                            playlist.name = e.as_ref().to_string();
                         }
                         "Description" => {
-                            playlist.description = e.decode().unwrap().into_owned().to_string();
+                            playlist.description = e.as_ref().to_string();
                         }
                         "Playlist Persistent ID" => {
-                            playlist.persistent_id = e.decode().unwrap().into_owned().to_string();
+                            playlist.persistent_id = e.as_ref().to_string();
                         }
                         "Parent Persistent ID" => {
-                            playlist.parent_persistent_id =
-                                e.decode().unwrap().into_owned().to_string();
+                            playlist.parent_persistent_id = e.as_ref().to_string();
                         }
                         "Distinguished Kind" => {
-                            playlist.distinguished_kind = i64::from_str_radix(
-                                &e.decode().unwrap().into_owned().to_string(),
-                                10,
-                            )
-                            .unwrap();
+                            playlist.distinguished_kind =
+                                i64::from_str_radix(&e.as_ref().to_string(), 10).unwrap();
                         }
                         "Smart Info" => {
                             // TODO: correct? field is data, not string as for others
-                            playlist.smart_info = e.decode().unwrap().into_owned().to_string();
+                            playlist.smart_info = e.as_ref().to_string();
                         }
                         "Smart Criteria" => {
                             // TODO: correct? field is data, not string as for others
-                            playlist.smart_criteria = e.decode().unwrap().into_owned().to_string();
+                            playlist.smart_criteria = e.as_ref().to_string();
                         }
                         _ => {}
                     }
                 }
                 if next_is_key {
-                    current_key = e.decode().unwrap().into_owned().to_string();
+                    current_key = e.as_ref().to_string();
                 }
             }
             Ok(Event::End(_)) => {
@@ -1263,7 +1256,7 @@ fn extract_playlist_tracks(
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => {
                 *depth += 1;
-                if str::from_utf8(e.name().as_ref()).unwrap() == "key" {
+                if e.name().as_ref() == "key" {
                     next_is_key = true;
                 }
             }
@@ -1271,10 +1264,7 @@ fn extract_playlist_tracks(
                 if next_is_value {
                     next_is_value = false;
 
-                    orig_track_ids.push(
-                        i64::from_str_radix(&e.decode().unwrap().into_owned().to_string(), 10)
-                            .unwrap(),
-                    );
+                    orig_track_ids.push(i64::from_str_radix(&e.as_ref().to_string(), 10).unwrap());
                 }
                 if next_is_key {
                     next_is_key = false;
