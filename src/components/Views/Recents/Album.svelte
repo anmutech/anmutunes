@@ -135,7 +135,7 @@
     transition: opacity 0.1s ease-in-out;
   }
 
-  .overlay-icon:hover {
+  .album-cover:hover .overlay-icon {
     opacity: 1;
   }
 

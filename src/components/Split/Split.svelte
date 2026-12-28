@@ -191,8 +191,10 @@
     align-items: center;
     opacity: 0;
     transition: opacity 0.1s ease-in-out;
+    cursor: pointer;
   }
 
+  .cover-img:hover + .overlay-icon,
   .overlay-icon:hover {
     opacity: 1;
   }
@@ -206,7 +208,6 @@
     height: 400px;
     width: 400px;
     padding: 2rem;
-    cursor: pointer;
   }
 
   .cover-img {
